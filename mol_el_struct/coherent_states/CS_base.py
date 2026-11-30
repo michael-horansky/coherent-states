@@ -37,6 +37,8 @@ class CS_Base():
         # Descriptor properties
         self.class_name = "base"
 
+    # -------------------------- Overlap < CS | CS > --------------------------
+
     def overlap(self, other, c = [], a = []):
         # This method evaluates <self | creation\hc annihilation | other>
         # Note that creation_sequence indices are in inverted order!
@@ -46,7 +48,7 @@ class CS_Base():
         # other is an instance of the same CS class
         # both operator sequences are 1D lists of mode indices
 
-        return(None)
+        return None
 
     def overlap_update(self, other, c = [], a = [], master_matrix_det = None, master_matrix_inv = None, master_matrix_alt_inv = None):
         return(self.overlap(other, c, a))
@@ -54,15 +56,29 @@ class CS_Base():
     def get_update_information(self, other):
         # returns master_matrix_det, master_matrix_inv, master_matrix_alt_inv, diagnostic
 
-        return(None, None, None, None)
+        return (None, None, None, None)
 
     def slog_overlap(self, other, c = [], a = []):
-        return(None, None)
+        return (None, None)
 
     def norm_overlap(self, other, c = [], a = []):
         # normalised overlap which prevents ftp error
         slog_overlap_sign, slog_overlap_mag = self.slog_overlap(other, c, a)
         sign_a, mag_a = self.log_norm_coef
         sign_b, mag_b = other.log_norm_coef
-        return((slog_overlap_sign * sign_a * sign_b) * np.exp(slog_overlap_mag - (mag_a + mag_b) / 2.0))
+        return (slog_overlap_sign * sign_a * sign_b) * np.exp(slog_overlap_mag - (mag_a + mag_b) / 2.0)
+
+    # ----------------------- Overlap < f. o. b. | CS > -----------------------
+
+    def slog_unnorm_component(self, m):
+        return (None, None)
+
+    def component(self, m):
+        # m is a list of length M that sums up to S
+        # m[i] represents the occupancy of the i-th mode
+        # This method returns the value of the overlap of the CS with the full
+        # occupancy basis vector described by m
+        sign_comp, mag_comp = self.slog_unnorm_component(m)
+        sign_N, mag_N = self.log_norm_coef
+        return sign_comp * sign_N * np.exp(mag_comp - mag_N / 2.0)
 

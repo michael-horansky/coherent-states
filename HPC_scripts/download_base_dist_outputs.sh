@@ -8,9 +8,9 @@
 #   -does not delete any files
 #   -shows progress for each file
 rsync -avh \
-    --exclude='/*_dist=1.0/molecule/' \
-    --exclude='/*_dist=1.0/self_analysis/' \
-    --include='/*_dist=1.0/' \
+    --exclude='/*11_dist=1.0/molecule/' \
+    --exclude='/*11_dist=1.0/self_analysis/' \
+    --include='/*11_dist=1.0/' \
     --exclude='/*/' \
     --progress \
     aire:/users/vzwt2244/coherent-states/mol_el_struct/outputs/ \

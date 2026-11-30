@@ -1,0 +1,294 @@
+\documentclass[english]{beamer}
+\mode<presentation>
+
+\logo{\includegraphics[height=0.7cm]{images/UoL.png}}
+
+%\usepackage[slovak]{babel}
+\usepackage[utf8]{inputenc}
+\usepackage{physics}
+\usepackage{tikz, pgfplots}
+%\DeclareMathSizes{12pt}{10pt}{10pt}{10pt}
+\titlegraphic{
+	%\vspace{0.5cm}	
+	\includegraphics[width=5cm]{images/UoL.png}
+	}
+
+\usepackage{multimedia}
+\RequirePackage{environ}
+
+\usepackage{changepage}
+\makeatletter
+\newenvironment{forcecenter}%
+    {\@parboxrestore%
+     \begin{adjustwidth}{}{\leftmargin}%
+    }{\end{adjustwidth}
+     }
+\makeatother
+
+%\graphicspath{images}
+
+%Use Okular!
+
+\newcommand\Wider[2][3em]{
+\makebox{\linewidth][c]{
+	\begin{minipage}{\dimexpr\textwidth+#1\relax}
+	\raggedright#2
+	\end{minipage}	
+	}
+}
+}
+
+\NewEnviron{sea}{
+	\fontsize{9}{12}
+    \begin{eqnarray*}
+   % \fontsize{12pt}{10pt}\selectfont
+    \BODY
+    \end{eqnarray*}
+    \normalsize
+}
+
+\begin{document}
+
+	\title{Monte Carlo electronic structure\\with\\particle-number-conserving Zombie states}
+	\author[Michal Horanský]{Michal Horanský\\\hfill\\Supervisor: Prof Dmitry Shalashilin}
+	%\author[Michal Horanský]{Michal Horanský\\\hfill\\University of Leeds}
+	%\maketitle
+	\date{November 25, 2026}
+	
+	\begin{frame}
+		\titlepage
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{Dawn of the Molecule}
+		\framesubtitle{Setting up the problem}
+		\begin{itemize}[<+->]
+			\item How do we find the ground state of a molecule?
+  			\begin{itemize}
+				\item Born-Oppenheimer
+  				\item Non-relativistic
+				\item Ab-initio
+			\end{itemize}
+		\end{itemize}
+		
+		\uncover<5->{
+		\begin{figure}
+		\centering
+		\begin{minipage}[c]{0.40\textwidth}
+			\begin{flushright}
+				\includegraphics[width=0.7\linewidth]{images/01_infinite_configuration_space}
+			\end{flushright}
+		\end{minipage}
+		\hfill
+		\begin{minipage}[c]{0.45\textwidth}
+			\caption{The space of all possible wavefunctions of the electron ensemble is infinite-dimensional and has yet not been equipped with a basis.}
+			\label{fig:01 infinite space}
+		\end{minipage}
+		\end{figure}
+		}
+
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{Dawn of the Molecule}
+		\framesubtitle{Constructing the basis}
+		\begin{itemize}[<+->]
+			\item Hartree-Fock method
+			\begin{itemize}
+				\item Choice of ABFs
+				\item Choice of truncation
+			\end{itemize}
+		\end{itemize}
+		
+		\uncover<4->{
+		\begin{figure}
+		\centering
+		\begin{minipage}[c]{0.40\textwidth}
+			\begin{flushright}
+				\includegraphics[width=0.7\linewidth]{images/02_mean_field_configuration_space}
+			\end{flushright}
+		\end{minipage}
+		\hfill
+		\begin{minipage}[c]{0.45\textwidth}
+			\caption{Mean-field approach yields a finite number of spin-orbitals, on which a Fock space may be constructed. Distance roughly corresponds to required number of transitions.}
+			\label{fig:02 mean field space}
+		\end{minipage}
+		\end{figure}
+		
+		Not pictured: the cross-section of a hyperplane with a high-dimensional hypercube, the actual shape of this basis.
+		}
+		
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{Coupling from Outer Space}
+		\framesubtitle{1st approximation: $\ket{\rm HF}$}
+		\begin{itemize}[<+->]
+			\item The Hartree-Fock reference state should be the lowest-energy pure occupation basis state
+			\item The ground state components will tend to get smaller with rising number of excitations
+		\end{itemize}
+		
+		\uncover<3->{
+		\begin{figure}
+		\centering
+		\begin{minipage}[c]{0.50\textwidth}
+			\includegraphics[width=0.95\linewidth]{images/03_HF_vs_FCI}
+		\end{minipage}
+		\hfill
+		\begin{minipage}[c]{0.45\textwidth}
+			\caption{$\ket{\rm HF}$ is the best pure-occupancy-state estimate for the ground state, but the true ground state is a non-trivial composite.}
+			\label{fig:03 HF vs FCI}
+		\end{minipage}
+		\end{figure}
+		}
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{Coupling from Outer Space}
+		\framesubtitle{A parametrised basis}
+		\begin{itemize}[<+->]
+			\item To cover the "rest" of the ground state, we would sample a continuously parametrised set of states
+			\begin{itemize}
+				\item Overcomplete basis
+				\item Linearly independent until saturation
+				\item $\ket{\rm HF}$ belongs to the set
+				\item Its parametric vicinity corresponds to excitation-based vicinity
+			\end{itemize}
+		\end{itemize}
+		
+		\uncover<6->{
+		\begin{figure}
+		\centering
+		\begin{minipage}[c]{0.70\textwidth}
+			\includegraphics[width=0.95\linewidth]{images/04_z_to_Fock}
+		\end{minipage}
+		\hfill
+		\begin{minipage}[c]{0.28\textwidth}
+			\caption{A quantum-state manifold mapped onto the occupancy basis. Vicinity to reference state on the parameter space corresponds to small components with high excitations.}
+			\label{fig:04 z to Fock}
+		\end{minipage}
+		\end{figure}
+		}
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{I Sampled a Zombie}
+		\framesubtitle{Zombie states}
+		\begin{itemize}[<+->]
+			\item Thouless-parametrised states seem natural
+			\begin{itemize}
+				\item Parameter components correspond to excitations
+				\item Approximately coherent under time evolution (good for dynamics)
+				\item ...overparametrised and slow.
+			\end{itemize}
+			\item Enter Zombie states:
+			\begin{itemize}
+				\item Parameters correspond to expected occupancies
+				\item Approximate Thouless states in vicinity of $\ket{\rm HF}$
+				\item Quicker overlap calculations.
+			\end{itemize}
+			\item Constructed like so:
+			$$\ket{S, \xi} = \frac{1}{S!}(\xi_1 \hat{b}_1^\dag + \dots + \xi_M \hat{b}_M^\dag)^S \ket{\rm vac}$$
+			where $\hat{b}_i^\dag$ creates a fermion and is 2-nilpotent, but obeys bosonic commutator algebra--the spin coherent state creation operator of a two-level system.
+		\end{itemize}
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{I Sampled a Zombie}
+		\framesubtitle{Choice of the probability density function}
+		\begin{itemize}[<+->]
+			\item Multivariate normal distribution centered around $\ket{\rm HF}$
+			\item How to choose second central moments?
+			\item Restricted basis with low excitations yields $\ket{\rm CISD}$
+			\begin{itemize}
+				\item Expected occupancies determine variances
+				\item Expected simultaneous occupancies determine correlations
+			\end{itemize}
+		\end{itemize}
+		
+		\uncover<6->{
+		\begin{figure}
+		\centering
+		\begin{minipage}[c]{0.70\textwidth}
+			\includegraphics[width=0.95\linewidth]{images/05_CISD_to_z}
+		\end{minipage}
+		\hfill
+		\begin{minipage}[c]{0.28\textwidth}
+			\caption{Explicit solution on the CISD (single and double excitations) basis informs the sampling distribution.}
+			\label{fig:05 CISD to z}
+		\end{minipage}
+		\end{figure}
+		}
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{50 States Later...}
+		\framesubtitle{Building a hybrid sample basis}
+		\begin{itemize}[<+->]
+			\item Monte Carlo builds a sample of basis states, on which the eigenvalue problem is solved explicitly.
+			\item $\ket{\rm CISD}$ is the first element of the basis
+			\item Every new element is a candidate Zombie state selected from a random subsample
+			\item Candidates are graded based on their impact on the basis' minimum energy eigenvalue and condition number
+			\item Benchmark system:
+			\begin{itemize}
+				\item ${\rm N}_2$ (singlet, RHF)
+				\item cc-pVDZ ABFs
+				\item Truncated at 11 spatial molecular orbitals
+				\item $\hat{S}_z$-restricted Hilbert space dimension: 32,670
+			\end{itemize}
+		\end{itemize}
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{50 States Later...}
+		\framesubtitle{Results for ${\rm N}_2$}
+		
+		\begin{figure}
+			\begin{adjustwidth}{-1cm}{-5mm}
+				\includegraphics[width=1\paperwidth]{images/06_N2_results}
+			\end{adjustwidth}
+			\begin{center}
+				\caption{Monte Carlo results for the benchmark ${\rm N}_2$ system. Difference from FCI: 1.758 mH $\pm$ 23 $\mu$H = 555 K. For $1/\sqrt{N}$ fit: 1.356 mH $\pm$ 7.8 $\mu$H = 428 K.}
+			\end{center}
+			\label{fig:06 N2 results}
+		\end{figure}
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{50 States Later...}
+		\framesubtitle{Outlook}
+		
+		\begin{itemize}[<+->]
+			\item Better sampling
+			\begin{itemize}
+				\item Refinement
+				\item Relaxation
+			\end{itemize}
+			\item Using the CS decomposition of the ground state
+			\begin{itemize}
+				\item Deformations
+				\item Dynamics
+			\end{itemize}
+		\end{itemize}
+	\end{frame}
+
+	\begin{frame}
+		\frametitle{Acknowledgements}
+		
+		This work is supported by the Engineering and Physical Sciences Research Council and the COSMOS project.
+		
+		The author would like to thank:
+		\begin{itemize}
+			\item Prof Dmitry Shalashilin
+			\item Dr Dmitry Makhov
+			\item Dr Ryan Brook
+		\end{itemize}
+		\begin{center}
+			\Huge Thank you for your attention
+		\end{center}
+		
+	\end{frame}
+
+
+
+\end{document}

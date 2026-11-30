@@ -130,6 +130,8 @@ def slog_esp(roots, order):
 
 class CS_Qubit(CS_Base):
 
+    class_name = "Qubit"
+
     @classmethod
     def null_state(cls, M, S):
         # returns an instance of this class which corresponds to the Hartree no-excitation state
@@ -200,6 +202,8 @@ class CS_Qubit(CS_Base):
 
         # Descriptor properties
         self.class_name = "Qubit"
+
+    # -------------------------- Overlap < CS | CS > --------------------------
 
     def overlap(self, other, c = [], a = []):
         # We assume that M, S match
@@ -313,6 +317,21 @@ class CS_Qubit(CS_Base):
         prefactor_log = np.log(np.abs(prefactor))
 
         return(prefactor_sgn * reduced_overlap_sgn, prefactor_log + reduced_overlap_log)
+
+    # ----------------------- Overlap < f. o. b. | CS > -----------------------
+
+    def slog_unnorm_component(self, m):
+        # The actual component of the unnorm ket is the product over components
+        # of z corresponding to occupied modes
+        res_sign = 1.0
+        res_mag = 0.0
+        for i in range(self.M):
+            if m[i] == 1:
+                if self.z[i] == 0:
+                    return (0.0, -np.inf)
+                res_sign *= self.z[i] / np.abs(self.z[i])
+                res_mag += np.log(np.abs(self.z[i]))
+        return (res_sign, res_mag)
 
 
 

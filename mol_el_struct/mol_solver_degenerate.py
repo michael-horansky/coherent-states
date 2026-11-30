@@ -7,14 +7,21 @@ import time
 
 from pyscf import gto, scf, cc, ao2mo, ci, fci
 
+import molecules_abstract
+
 from sampling.class_Sampler import Sampler
 
+from coherent_states.OBV import OBV
+from coherent_states.OBCV import OBCV
 from coherent_states.CS_Thouless import CS_Thouless
 from coherent_states.CS_Qubit import CS_Qubit
 from coherent_states.CS_sample import CS_sample
 
-from project_management_utils.Journal import journal
+from project_management_utils.Correspondent import Correspondent
 from project_management_utils.Disk_Jockey import Disk_Jockey
+
+from Aggregator_catalogue import mol_solver_degenerate_aggregator
+
 import functions
 
 
@@ -97,6 +104,10 @@ def parse_param(kwargs, key, default = None, options = None):
 
 class ground_state_solver():
 
+    # General ground state solver correspondent
+
+    GSE_Correspondent = Correspondent({"ID" : "GSE", "label" : "G.s. solver", "color" : ("blue", True)})
+
     ###########################################################################
     # --------------- STATIC METHODS, CONSTRUCTORS, DESCRIPTORS ---------------
     ###########################################################################
@@ -141,10 +152,10 @@ class ground_state_solver():
         #   10: Micro-subroutine (expected to repeat many times)
         # Typically, writes within subroutines are one level of verbosity higher than the subroutine itself
 
-        journal.enter(f"Initialising molecule solver {ID}")
+        ground_state_solver.GSE_Correspondent.enter(f"Initialising molecule solver {ID}")
 
         # Data Storage Manager
-        journal.write("Initialising Data Storage Manager", 1)
+        ground_state_solver.GSE_Correspondent.write("Initialising Data Storage Manager", 1)
         self.disk_jockey = Disk_Jockey(f"outputs/{self.ID}")
         self.disk_jockey.create_data_nodes(ground_state_solver.data_nodes) # Each solver call adds a new node dynamically
 
@@ -152,8 +163,11 @@ class ground_state_solver():
         self.diagnostics_log = []
         # The structure of the diagnostics log is like so: every element is either a list (for multiple same-level subprocedures) or a dict (for a header : content) pair
 
+        # Aggregator
+        self.aggregator = mol_solver_degenerate_aggregator.template()
+
         # ----------- Self-analysis properties
-        journal.write("Initialising self-analysis properties", 1)
+        ground_state_solver.GSE_Correspondent.write("Initialising self-analysis properties", 1)
         self.checklist = [] # List of succesfully performed actions
         self.measured_datasets = [] # list of dataset labels
 
@@ -171,7 +185,7 @@ class ground_state_solver():
         # Low-excitation solution properties
         self.LE_sol = {
             "E" : None, # Energy of solution
-            "sol" : None, # dict[occ tuple] = coefficient
+            "sol" : None, # OBCV instance
             "exp" : None # expectation value constraint object, context-sensitive form
             }
         self.LE_description = {
@@ -180,7 +194,10 @@ class ground_state_solver():
             "params" : None # parameters used during the solving
             }
 
-        journal.exit()
+        self.ds_samples = {} # ds label : CS_sample
+        self.ds_samples_meta = {} # ds label : meta
+
+        ground_state_solver.GSE_Correspondent.exit()
 
         self.find_ground_state_methods = {
             "sampling" : self.find_ground_state_sampling,
@@ -242,22 +259,24 @@ class ground_state_solver():
     def spin_label(self):
         # Human-readable label for the molecule spin value
         if "mol_init" in self.checklist:
-            if self.mol.spin == 0:
+            if self.mol_spin == 0:
                 return("singlet")
-            elif self.mol.spin == 1:
+            elif self.mol_spin == 1:
                 return("doublet")
-            elif self.mol.spin == 2:
+            elif self.mol_spin == 2:
                 return("triplet")
             else:
-                return(f"(2S+1)={self.mol.spin}")
+                return(f"(2S+1)={self.mol_spin}")
         return("[mol not initialised]")
 
     def E_frac(self, E_val):
         # Expresses energy value as fraction of the way from ref state to true sol, if known
 
         if self.reference_state_energy is None:
+            ground_state_solver.GSE_Correspondent.error("Ref state energy unknown.")
             return(None)
         if self.FCI_sol["E"] is None:
+            ground_state_solver.GSE_Correspondent.error("FCI energy unknown.")
             return(None)
         return( (self.reference_state_energy - E_val) / (self.reference_state_energy - self.FCI_sol["E"]) )
 
@@ -331,7 +350,7 @@ class ground_state_solver():
 
     def get_all_slater_determinants_with_fixed_S(self, M, S):
 
-        journal.enter(f"Getting all Slater determinants for M = {M}, S = {S}", 5)
+        ground_state_solver.GSE_Correspondent.enter(f"Getting all Slater determinants for M = {M}, S = {S}", 5)
         res = [ [1] * S + [0] * (M - S) ]
         while(True):
             next_state = functions.choose_iterator(res[-1])
@@ -339,8 +358,8 @@ class ground_state_solver():
                 break
             res.append(next_state)
 
-        journal.write(f"Found {len(res)} states.", 6)
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Found {len(res)} states.", 6)
+        ground_state_solver.GSE_Correspondent.exit()
         return(res)
 
 
@@ -352,21 +371,21 @@ class ground_state_solver():
         # if trim_M is set to an int S <= trim_M < mol.nao, we will restrict
         # the occupancy basis to the lowest trim_M MOs.
 
-        journal.enter(f"Getting the full electronic occupancy basis with trim_M = {trim_M}", 5)
+        ground_state_solver.GSE_Correspondent.enter(f"Getting the full electronic occupancy basis with trim_M = {trim_M}", 5)
 
         if trim_M is None:
             M = self.N_MO
         else:
             M = trim_M
-        journal.write(f"Mode number for basis = {M}", 6)
+        ground_state_solver.GSE_Correspondent.write(f"Mode number for basis = {M}", 6)
         S_A = self.S_alpha
         S_B = self.S_beta
-        journal.write(f"Total electron numbers for basis: S_alpha = {S_A}, S_beta = {S_B}.", 6)
+        ground_state_solver.GSE_Correspondent.write(f"Total electron numbers for basis: S_alpha = {S_A}, S_beta = {S_B}.", 6)
 
         full_basis_A = self.get_all_slater_determinants_with_fixed_S(M, S_A)
         full_basis_B = self.get_all_slater_determinants_with_fixed_S(M, S_B)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(full_basis_A, full_basis_B)
 
     def get_exchange_integral_on_occupancy(self, occ_a, occ_b, c = [], a = []):
@@ -466,19 +485,19 @@ class ground_state_solver():
         #print("Up-up:", upup)
         #print("Down-down:", downdown)
         #print("Mixed spin:", mixed)
-        H_nuc = self.mol.energy_nuc() * alpha_overlap * beta_overlap
+        H_nuc = self.E_nuclear * alpha_overlap * beta_overlap
         return(H_one_term + H_two_term + H_nuc)
 
     def find_ground_state_on_full_ci(self, trim_M = None):
 
-        journal.enter(f"Finding the ground state on full occupancy basis with trim_M = {trim_M}", 2)
+        ground_state_solver.GSE_Correspondent.enter(f"Finding the ground state on full occupancy basis with trim_M = {trim_M}", 2)
 
         if trim_M is None:
             M = self.N_MO
         else:
             M = trim_M
 
-        journal.write(f"Mode number for basis = {M}", 5)
+        ground_state_solver.GSE_Correspondent.write(f"Mode number for basis = {M}", 5)
 
         fb_A, fb_B = self.get_full_basis(trim_M)
 
@@ -492,22 +511,22 @@ class ground_state_solver():
 
         msg = f"Explicit Hamiltonian evaluation on a trimmed full CI"
 
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = len(fb) * len(fb))
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = len(fb) * len(fb))
         for i in range(len(fb)):
             for j in range(len(fb)):
                 H[i][j] = self.get_H_overlap_on_occupancy(fb[i], fb[j])
-                journal.semaphor_progress(S_ID = sem_A)
+                ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
-        journal.enter(f"Diagonalising Hamiltonian matrix", 3)
+        ground_state_solver.GSE_Correspondent.enter(f"Diagonalising Hamiltonian matrix", 3)
         energy_levels, energy_states = np.linalg.eig(H)
         ground_state_index = np.argmin(energy_levels)
         ground_state_energy = energy_levels[ground_state_index].real
 
-        journal.enter(f"Obtained ground state energy = {ground_state_energy}", 3)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtained ground state energy = {ground_state_energy}", 3)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(ground_state_energy)
 
 
@@ -546,8 +565,8 @@ class ground_state_solver():
             dataset_label = f"sampling_{N-1}_{sampling_method}_{CS_type}_{assume_spin_symmetry}"
 
 
-        journal.enter(f"Obtaining the ground state with the method \"random sampling\" [CS types = {CS_type}, N = {N - 1}, sampling method = {sampling_method}, assume spin symmetry = {assume_spin_symmetry}]", 0)
-        journal.write(f"Dataset label is \"{dataset_label}\"", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"random sampling\" [CS types = {CS_type}, N = {N - 1}, sampling method = {sampling_method}, assume spin symmetry = {assume_spin_symmetry}]", 0)
+        ground_state_solver.GSE_Correspondent.write(f"Dataset label is \"{dataset_label}\"", 1)
 
 
 
@@ -559,7 +578,7 @@ class ground_state_solver():
 
         # We sample around the HF null guess, i.e. Z = 0
         # We include one extra basis vector - the null point itself!
-        journal.write(f"Sampling the Z-parameter space with provided methods.", 3)
+        ground_state_solver.GSE_Correspondent.write(f"Sampling the Z-parameter space with provided methods.", 3)
         cur_CS_sample = [[ground_state_solver.coherent_state_types[CS_type].null_state(self.N_MO, self.S_alpha), ground_state_solver.coherent_state_types[CS_type].null_state(self.N_MO, self.S_beta)]]
         for i in range(N - 1):
 
@@ -577,16 +596,16 @@ class ground_state_solver():
         for i in range(N):
             basis_samples_bulk.append([cur_CS_sample[i][0].z, cur_CS_sample[i][1].z])
         self.disk_jockey.commit_datum_bulk(dataset_label, "basis_samples", basis_samples_bulk)
-        journal.write(f"Basis sample of size {N} committed", 1)
+        ground_state_solver.GSE_Correspondent.write(f"Basis sample of size {N} committed", 1)
 
         #procedure_diagnostic.append(f"basis norm max/min = {np.max(norm_coefs) / np.min(norm_coefs)}")
 
-        journal.write(f"Initialising overlap matrix", 4)
+        ground_state_solver.GSE_Correspondent.write(f"Initialising overlap matrix", 4)
         overlap_matrix = np.zeros((N, N), dtype=complex) # [a][b] = <a|b>
         for i in range(N):
             for j in range(N):
                 overlap_matrix[i][j] = cur_CS_sample[i][0].norm_overlap(cur_CS_sample[j][0]) * cur_CS_sample[i][1].norm_overlap(cur_CS_sample[j][1])
-        journal.write(f"Overlap matrix condition number = {np.linalg.cond(overlap_matrix)}", 1)
+        ground_state_solver.GSE_Correspondent.write(f"Overlap matrix condition number = {np.linalg.cond(overlap_matrix)}", 1)
 
         # At what trim number is the condition number maximal?
         S_cond_trim_max = 1
@@ -602,14 +621,14 @@ class ground_state_solver():
         H_eff = np.zeros((N, N), dtype=complex)
 
         msg = f"Explicit Hamiltonian evaluation"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = N * (N + 1) / 2)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = N * (N + 1) / 2)
 
         for a in range(N):
             # Here the diagonal <Z_a|H|Z_a>
             cur_H_overlap = self.H_overlap(cur_CS_sample[a], cur_CS_sample[a])
             H_eff[a][a] = cur_H_overlap
 
-            journal.semaphor_progress(S_ID = sem_A)
+            ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
             # Here the off-diagonal, using the fact that H_eff is a Hermitian matrix
             for b in range(a):
@@ -618,9 +637,9 @@ class ground_state_solver():
                 H_eff[a][b] = cur_H_overlap
                 H_eff[b][a] = np.conjugate(H_eff[a][b])
 
-                journal.semaphor_progress(S_ID = sem_A)
+                ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         # H_eff diagonal terms
         print("------ Debug and diagnostics")
@@ -678,7 +697,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         return(N_vals, convergence_sols)
 
@@ -735,13 +754,13 @@ class ground_state_solver():
         H_eff = np.zeros((N, N), dtype=complex)
 
         msg = f"Explicit Hamiltonian evaluation"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = N * (N + 1) / 2)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = N * (N + 1) / 2)
 
         for a in range(N):
             # Here the diagonal <Z_a|H|Z_a>
             cur_H_overlap = self.H_overlap(cur_CS_sample[a], cur_CS_sample[a])
             H_eff[a][a] = cur_H_overlap
-            journal.semaphor_progress(S_ID = sem_A)
+            ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
             # Here the off-diagonal, using the fact that H_eff is a Hermitian matrix
             for b in range(a):
@@ -750,9 +769,9 @@ class ground_state_solver():
                 H_eff[a][b] = cur_H_overlap
                 H_eff[b][a] = np.conjugate(H_eff[a][b])
 
-                journal.semaphor_progress(S_ID = sem_A)
+                ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         # H_eff diagonal terms
         print("------ Debug and diagnostics")
@@ -841,7 +860,7 @@ class ground_state_solver():
             dataset_label = f"SEGS_width_{N}_{N_subsample}_{CS_type}"
 
 
-        journal.enter(f"Obtaining the ground state with the method \"SEGS for dist width\" [N = {N}, N_sub = {N_subsample}, CS = {CS_type}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"SEGS for dist width\" [N = {N}, N_sub = {N_subsample}, CS = {CS_type}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -853,7 +872,7 @@ class ground_state_solver():
         assert self.S_alpha == self.S_beta # So far only RHF!
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         cur_SECS_heatmap = self.LE_sol["exp"]
 
@@ -862,7 +881,7 @@ class ground_state_solver():
 
 
         # Here, depending on the CS type, we set up the normal distribution parameters
-        journal.write(f"Determining proper Z-parameter constants for the sampling process", 7)
+        ground_state_solver.GSE_Correspondent.write(f"Determining proper Z-parameter constants for the sampling process", 7)
         if CS_type == "Thouless":
             shape_alpha = (self.N_MO - self.S_alpha, self.S_alpha)
             shape_beta = (self.N_MO - self.S_beta, self.S_beta)
@@ -890,13 +909,13 @@ class ground_state_solver():
                         np.sqrt(np.sum(cur_SECS_heatmap, axis = 1)),
                         np.sqrt(np.sum(cur_SECS_heatmap, axis = 0))
                     ))
-        journal.write(f"Spin-alpha has shape {shape_alpha}; spin-beta has shape {shape_beta}", 3)
+        ground_state_solver.GSE_Correspondent.write(f"Spin-alpha has shape {shape_alpha}; spin-beta has shape {shape_beta}", 3)
 
         N_vals = [1]
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1, width = 30)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1, width = 30)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -912,7 +931,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -925,7 +944,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_phase(self, **kwargs):
@@ -959,7 +978,7 @@ class ground_state_solver():
             dataset_label = f"SEGS_phase_{N}_{N_subsample}_{CS_type}"
 
 
-        journal.enter(f"Obtaining the ground state with the method \"SEGS with random phase\" [N = {N}, N_sub = {N_subsample}, CS type = {CS_type}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"SEGS with random phase\" [N = {N}, N_sub = {N_subsample}, CS type = {CS_type}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -971,7 +990,7 @@ class ground_state_solver():
         assert self.S_alpha == self.S_beta
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         cur_SECS_heatmap = self.LE_sol["exp"]
 
@@ -979,7 +998,7 @@ class ground_state_solver():
         cur_sample = CS_sample(self, CS_Thouless, add_ref_state = True)
 
 
-        journal.write(f"Determining proper Z-parameter constants for the sampling process", 7)
+        ground_state_solver.GSE_Correspondent.write(f"Determining proper Z-parameter constants for the sampling process", 7)
 
         shape_alpha = (self.N_MO - self.S_alpha, self.S_alpha)
         shape_beta = (self.N_MO - self.S_beta, self.S_beta)
@@ -987,13 +1006,13 @@ class ground_state_solver():
         centres_beta = np.zeros(shape_beta)
 
 
-        journal.write(f"Spin-alpha has shape {shape_alpha}; spin-beta has shape {shape_beta}", 3)
+        ground_state_solver.GSE_Correspondent.write(f"Spin-alpha has shape {shape_alpha}; spin-beta has shape {shape_beta}", 3)
 
         N_vals = [1]
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -1009,7 +1028,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -1021,7 +1040,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         return(N_vals, convergence_sols)
 
@@ -1060,7 +1079,7 @@ class ground_state_solver():
             dataset_label = f"LEGS_first_order_{N}_{N_subsample}_{CS_type}"
 
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS 1st ord.\" [N = {N}, N_sub = {N_subsample}, CS = {CS_type}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS 1st ord.\" [N = {N}, N_sub = {N_subsample}, CS = {CS_type}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -1070,7 +1089,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         cur_LE_heatmap = self.LE_sol["exp"] #["g"/"a"/"b"/"ab"] for first order
 
@@ -1109,7 +1128,7 @@ class ground_state_solver():
         eigvals, eigvecs = np.linalg.eigh(cov_matrix)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov_matrix, N * N_subsample)
@@ -1135,7 +1154,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -1152,7 +1171,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -1165,7 +1184,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_mixed_spin_covariance(self, **kwargs):
@@ -1213,7 +1232,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_mixed_spin_covariance_{N}_{N_subsample}_{CS_type}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS mixed spin covariance\" [N = {N}, N_sub = {N_subsample}, CS = {CS_type}, sigma : {sigma}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS mixed spin covariance\" [N = {N}, N_sub = {N_subsample}, CS = {CS_type}, sigma : {sigma}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -1223,7 +1242,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         cur_LE_heatmap = self.LE_sol["exp"] #["g"/"a"/"b"/"ab"] for first order
 
@@ -1262,12 +1281,12 @@ class ground_state_solver():
         required_variance = np.sum(np.abs(cov_matrix), axis = 1) # minimal diag terms to achieve positive semidefiniteness
         cov_matrix += np.diag(required_variance + stds * stds)
 
-        journal.write(f"Default variance: {stds * stds}; required additional variance: {required_variance}")
+        ground_state_solver.GSE_Correspondent.write(f"Default variance: {stds * stds}; required additional variance: {required_variance}")
 
         eigvals, eigvecs = np.linalg.eigh(cov_matrix)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov_matrix, N * N_subsample)
@@ -1293,7 +1312,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -1310,7 +1329,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -1323,7 +1342,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov(self, **kwargs):
@@ -1356,7 +1375,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_Zombie_cov_{N}_{N_subsample}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov\" [N = {N}, N_sub = {N_subsample}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov\" [N = {N}, N_sub = {N_subsample}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -1366,7 +1385,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -1378,7 +1397,7 @@ class ground_state_solver():
         cov = np.zeros( (2 * self.N_MO, 2 * self.N_MO) )
 
 
-        journal.print_matrix(self.LE_sol["red"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(self.LE_sol["red"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
 
 
 
@@ -1441,14 +1460,14 @@ class ground_state_solver():
                 np.round(2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])), dec_point)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "var", "gershgorin disc", "leeway"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
             list_of_rows = diagnostic_table
             )
 
-        journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
 
         """print("")
         print("- Means -")
@@ -1463,14 +1482,14 @@ class ground_state_solver():
         print("")"""
 
 
-        """journal.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
+        """ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
         for i in range(2 * self.N_MO):
             cov[i][i] = np.sum(np.abs(cov[i]))"""
 
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov, N * N_subsample)
@@ -1488,7 +1507,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -1505,7 +1524,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -1518,7 +1537,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov_ALT(self, **kwargs):
@@ -1551,7 +1570,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_Zombie_cov_{N}_{N_subsample}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov\" [N = {N}, N_sub = {N_subsample}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov\" [N = {N}, N_sub = {N_subsample}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -1561,7 +1580,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -1575,10 +1594,10 @@ class ground_state_solver():
         cov = np.zeros( (2 * self.N_MO, 2 * self.N_MO) )
 
 
-        journal.print_matrix(self.LE_sol["red"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(self.LE_sol["red"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
 
         # initialise means and variances Dima style (mean = std)
-        journal.write("Means and variances Dima style (mean = std, and derived from the calculated mean of square)")
+        ground_state_solver.GSE_Correspondent.write("Means and variances Dima style (mean = std, and derived from the calculated mean of square)")
         for i in range(self.N_MO):
             norm_coef = 1.0
             if i >= self.S_alpha:
@@ -1644,14 +1663,14 @@ class ground_state_solver():
                 np.round(2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])), dec_point)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "var", "gershgorin disc", "leeway"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
             list_of_rows = diagnostic_table
             )
 
-        journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
 
         """print("")
         print("- Means -")
@@ -1666,14 +1685,14 @@ class ground_state_solver():
         print("")"""
 
 
-        """journal.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
+        """ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
         for i in range(2 * self.N_MO):
             cov[i][i] = np.sum(np.abs(cov[i]))"""
 
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov, N * N_subsample)
@@ -1691,7 +1710,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -1708,7 +1727,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -1721,7 +1740,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov_SRRM(self, **kwargs):
@@ -1757,7 +1776,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_Zombie_cov_SRRM_{N}_{N_subsample}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SRRM\" [N = {N}, N_sub = {N_subsample}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SRRM\" [N = {N}, N_sub = {N_subsample}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -1767,7 +1786,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -1781,10 +1800,10 @@ class ground_state_solver():
         cov = np.zeros( (2 * self.N_MO, 2 * self.N_MO) )
 
 
-        journal.print_matrix(self.LE_sol["SRRM"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(self.LE_sol["SRRM"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
 
         # initialise means and variances Dima style (mean = std)
-        journal.write("Means and variances Dima style (mean = std, and derived from the calculated mean of square)")
+        ground_state_solver.GSE_Correspondent.write("Means and variances Dima style (mean = std, and derived from the calculated mean of square)")
         for i in range(self.N_MO):
             norm_coef = 1.0
             if i >= self.S_alpha:
@@ -1850,14 +1869,14 @@ class ground_state_solver():
                 np.round(2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])), dec_point)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "var", "gershgorin disc", "leeway"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
             list_of_rows = diagnostic_table
             )
 
-        journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
 
         """print("")
         print("- Means -")
@@ -1874,10 +1893,10 @@ class ground_state_solver():
         # -------------- making sure covariances dont overshadow the variances ----------------
 
         """
-        journal.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
+        ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
         for i in range(2 * self.N_MO):
             cov[i][i] = np.sum(np.abs(cov[i]))"""
-        journal.write("Gershgorin-proving the covariance matrix by re-scaling the off-diagonal terms")
+        ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by re-scaling the off-diagonal terms")
         for i in range(2 * self.N_MO):
             row_coef = (np.sum(np.abs(cov[i])) - cov[i][i]) / cov[i][i]
             if row_coef > 1.0:
@@ -1896,7 +1915,7 @@ class ground_state_solver():
                 np.round(2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])), dec_point)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "var", "gershgorin disc", "leeway"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
@@ -1906,7 +1925,7 @@ class ground_state_solver():
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov, N * N_subsample)
@@ -1924,7 +1943,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -1941,7 +1960,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -1954,7 +1973,7 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov_SRRM_alt(self, **kwargs):
@@ -1996,7 +2015,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_Zombie_cov_SRRM_alt_{N}_{N_subsample}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SRRM alt\" [N = {N}, N_sub = {N_subsample}, cov_proportion = {cov_proportion}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SRRM alt\" [N = {N}, N_sub = {N_subsample}, cov_proportion = {cov_proportion}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -2013,7 +2032,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -2058,10 +2077,10 @@ class ground_state_solver():
 
 
 
-        journal.print_matrix(self.LE_sol["SRRM"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(self.LE_sol["SRRM"][:self.N_MO,:self.N_MO], "qubit transition matrix", dec_points = 5)
 
         # initialise means and variances Dima style (mean = std)
-        journal.write("Means and variances Dima style (mean = std, and derived from the calculated mean of square)")
+        ground_state_solver.GSE_Correspondent.write("Means and variances Dima style (mean = std, and derived from the calculated mean of square)")
         for i in range(self.N_MO):
             if i < self.S_alpha:
                 sq_means[spat_to_spin_idx("a", i)] = self.LE_sol["SRRM"][spat_to_spin_idx("a", i)][i]
@@ -2167,22 +2186,22 @@ class ground_state_solver():
                 np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
             list_of_rows = diagnostic_table
             )
 
-        journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
 
         # -------------- making sure covariances dont overshadow the variances ----------------
 
 
-        #journal.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
+        #ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
         #for i in range(2 * self.N_MO):
         #    cov[i][i] = np.sum(np.abs(cov[i]))
-        journal.write("Gershgorin-proving the covariance matrix by re-scaling the off-diagonal terms")
+        ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by re-scaling the off-diagonal terms")
         for i in range(2 * self.N_MO):
             if np.sum(np.abs(cov[i])) - cov[i][i] == 0.0:
                 # No off-diagonal terms, we protect against div by zero
@@ -2216,7 +2235,7 @@ class ground_state_solver():
                 np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
@@ -2226,7 +2245,7 @@ class ground_state_solver():
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov, N * N_subsample)
@@ -2244,7 +2263,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -2261,7 +2280,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -2275,9 +2294,9 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.write(f"Measured datasets: {self.measured_datasets}")
+        ground_state_solver.GSE_Correspondent.write(f"Measured datasets: {self.measured_datasets}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov_SRRM_mirror(self, **kwargs):
@@ -2319,7 +2338,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_Zombie_cov_SRRM_mirror_{N}_{N_subsample}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SRRM mirror\" [N = {N}, N_sub = {N_subsample}, cov_proportion = {cov_proportion}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SRRM mirror\" [N = {N}, N_sub = {N_subsample}, cov_proportion = {cov_proportion}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -2336,7 +2355,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -2423,22 +2442,22 @@ class ground_state_solver():
                 np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
             list_of_rows = diagnostic_table
             )
 
-        journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
 
         # -------------- making sure covariances dont overshadow the variances ----------------
 
 
-        #journal.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
+        #ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by increasing variances by their respective Gershgorin disc radii")
         #for i in range(2 * self.N_MO):
         #    cov[i][i] = np.sum(np.abs(cov[i]))
-        journal.write("Gershgorin-proving the covariance matrix by re-scaling the off-diagonal terms")
+        ground_state_solver.GSE_Correspondent.write("Gershgorin-proving the covariance matrix by re-scaling the off-diagonal terms")
         for i in range(2 * self.N_MO):
             if np.sum(np.abs(cov[i])) - cov[i][i] == 0.0:
                 # No off-diagonal terms, we protect against div by zero
@@ -2472,7 +2491,7 @@ class ground_state_solver():
                 np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
@@ -2482,7 +2501,7 @@ class ground_state_solver():
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov, N * N_subsample)
@@ -2507,7 +2526,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -2524,7 +2543,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -2538,9 +2557,9 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.write(f"Measured datasets: {self.measured_datasets}")
+        ground_state_solver.GSE_Correspondent.write(f"Measured datasets: {self.measured_datasets}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov_SOPM(self, **kwargs):
@@ -2575,7 +2594,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_Zombie_cov_SOPM_{N}_{N_subsample}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SOPM\" [N = {N}, N_sub = {N_subsample}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov SOPM\" [N = {N}, N_sub = {N_subsample}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -2591,7 +2610,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -2664,21 +2683,21 @@ class ground_state_solver():
                 np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
             list_of_rows = diagnostic_table
             )
 
-        journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
 
         # -------------- making sure covariances dont overshadow the variances ----------------
 
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov, N * N_subsample)
@@ -2697,7 +2716,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -2714,7 +2733,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -2728,9 +2747,9 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.write(f"Measured datasets: {self.measured_datasets}")
+        ground_state_solver.GSE_Correspondent.write(f"Measured datasets: {self.measured_datasets}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov_RSOPM_moment_matching(self, **kwargs):
@@ -2776,55 +2795,41 @@ class ground_state_solver():
         sym = parse_param(kwargs, "sym", "default", {"default", "full", "phase", "none"})
         alpha = parse_param(kwargs, "alpha", 1.0)
         heur = parse_param(kwargs, "heur", "struct", {"struct", "score"})
+        hybrid = parse_param(kwargs, "hybrid", 0, {1, 0})
 
         dataset_label = parse_param(kwargs, "dataset_label", f"LEGS_Zombie_cov_RSOPM_moment_matching_{N}_{N_subsample}_{N_no_cov}_{rs_label}_{sym}_{alpha}_{heur}")
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov RSOPM moment matching\" [N = {N}, N_sub = {N_subsample}, N_no_cov = {N_no_cov}, rs = {randomise_signs}, sym = {sym}, alpha = {alpha}, heur = {heur}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov RSOPM moment matching\" [N = {N}, N_sub = {N_subsample}, N_no_cov = {N_no_cov}, rs = {randomise_signs}, sym = {sym}, alpha = {alpha}, heur = {heur}, hybrid = {hybrid}]", 1)
 
-
-        # Disk jockey node creation and metadata storage
-        self.disk_jockey.create_data_nodes({dataset_label : {"basis_samples" : "pkl", "result_energy_states" : "csv"}})
-        self.disk_jockey.commit_metadatum(dataset_label, "basis_samples", {
-                "method" : "LEGS_Zombie_cov_RSOPM_moment_matching", # required
-                "params" : {
-                    "N" : N,
-                    "N_sub" : N_subsample,
-                    "N_no_cov" : N_no_cov,
-                    "rs" : randomise_signs,
-                    "sym" : sym,
-                    "alpha" : alpha,
-                    "heur" : heur
-                }
-            })
-        self.user_actions += f"find_ground_state_LEGS_Zombie_cov_RSOPM_moment_matching [N = {N}, N_sub = {N_subsample}, N_no_cov = {N_no_cov}, rs = {randomise_signs}, sym = {sym}, alpha = {alpha}, heur = {heur}]\n"
+        self.user_actions += f"find_ground_state_LEGS_Zombie_cov_RSOPM_moment_matching [N = {N}, N_sub = {N_subsample}, N_no_cov = {N_no_cov}, rs = {randomise_signs}, sym = {sym}, alpha = {alpha}, heur = {heur}, hybrid = {hybrid}]\n"
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         if randomise_signs == "ai":
-            journal.write("Parameter phases are untouched after sampling.")
+            ground_state_solver.GSE_Correspondent.write("Parameter phases are untouched after sampling.")
         elif randomise_signs == "rs":
-            journal.write("Parameter signs are randomised.")
+            ground_state_solver.GSE_Correspondent.write("Parameter signs are randomised.")
         elif randomise_signs == "rp":
-            journal.write("Parameter phases are randomised.")
+            ground_state_solver.GSE_Correspondent.write("Parameter phases are randomised.")
 
         if sym == "default":
-            journal.write("Automatic symmetry determination.")
+            ground_state_solver.GSE_Correspondent.write("Automatic symmetry determination.")
             if self.HF_method == "RHF":
                 sym = "phase"
-                journal.write("Restricted HF -> magnitudes symmetrical, phases randomised.")
+                ground_state_solver.GSE_Correspondent.write("Restricted HF -> magnitudes symmetrical, phases randomised.")
             elif self.HF_method == "UHF":
                 sym = "none"
-                journal.write("Unrestricted HF -> no symmetrisation between spin-subspaces except for covariance.")
+                ground_state_solver.GSE_Correspondent.write("Unrestricted HF -> no symmetrisation between spin-subspaces except for covariance.")
 
         if heur == "struct":
-            journal.write("Candidates are compared lexicographically based on their condition numbers and energy estimates.")
+            ground_state_solver.GSE_Correspondent.write("Candidates are compared lexicographically based on their condition numbers and energy estimates.")
         elif heur == "score":
-            journal.write("Candidates are compared based on a scoring function combining their condition numbers and energy estimates.")
+            ground_state_solver.GSE_Correspondent.write("Candidates are compared based on a scoring function combining their condition numbers and energy estimates.")
 
         # We now manually sample Thouless states guided by the LE solution
-        cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
+        cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True, hybridize = (hybrid == 1))
 
         # We find the means and the covariances
         spin_idx_dict = {"a" : 0, "b" : 1}
@@ -2887,14 +2892,14 @@ class ground_state_solver():
                     np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                     ])
 
-            journal.print_table(
+            ground_state_solver.GSE_Correspondent.print_table(
                 table_name = "LE Zombie diag.",
                 column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
                 row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
                 list_of_rows = diagnostic_table
                 )
 
-            journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
         else:
             diagnostic_table = []
             for s in ["a", "b"]:
@@ -2908,25 +2913,25 @@ class ground_state_solver():
                         np.round(100 * (2 * cov[spat_to_spin_idx(s, i)][spat_to_spin_idx(s, i)] - np.sum(np.abs(cov[spat_to_spin_idx(s, i)])) ) / cov[spat_to_spin_idx(s, i)][spat_to_spin_idx(s, i)], 1)
                         ])
 
-            journal.print_table(
+            ground_state_solver.GSE_Correspondent.print_table(
                 table_name = "LE Zombie diag.",
                 column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
                 row_names = np.arange(1, 2 * self.N_MO + 1, 1, dtype = int),
                 list_of_rows = diagnostic_table
                 )
 
-            journal.print_matrix(cov[:self.N_MO, :self.N_MO], "cov(a, a)", dec_points = 5)
-            journal.print_matrix(cov[:self.N_MO, self.N_MO:], "cov(a, b)", dec_points = 5)
-            journal.print_matrix(cov[self.N_MO:, self.N_MO:], "cov(b, b)", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO, :self.N_MO], "cov(a, a)", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO, self.N_MO:], "cov(a, b)", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[self.N_MO:, self.N_MO:], "cov(b, b)", dec_points = 5)
 
         # -------------- making sure covariances dont overshadow the variances ----------------
 
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
-        journal.enter("Creating a Sampler")
+        ground_state_solver.GSE_Correspondent.enter("Creating a Sampler")
 
         if sym == "none":
             Sampler_cov = Sampler("MNDps", m = means, S = cov, pr = randomise_signs, sym = sym)
@@ -2942,7 +2947,7 @@ class ground_state_solver():
             max_tau =  N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1
         elif heur == "S":
             max_tau = ((N + 2) * (N + 1) / 2 - 1) + 1
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = max_tau, update_on_every_tick = True)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = max_tau, update_on_every_tick = True)
 
         for n in range(N):
             cur_sample.add_best_of_subsample(Sampler_cov, min_tries = N_subsample, max_tries = N_subsample * 10, max_cond = 1e8, S_ID = sem_A, heuristic = heur, reject_high_overlap = True)
@@ -2952,7 +2957,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        calc_duration = journal.exit()
+        calc_duration = ground_state_solver.GSE_Correspondent.exit()
 
 
         quick_output_table = []
@@ -2962,7 +2967,7 @@ class ground_state_solver():
             quick_output_table_row_names.append(f"{n + 1} states")
             quick_output_table.append([cur_sample.E_ground[n], cur_sample.H[n][n].real, cur_sample.S_cond[n], f"{self.E_frac(cur_sample.E_ground[n]):.1%}" ])
         quick_output_table_row_names[0] = "ref state"
-        journal.print_table("Outputs", quick_output_table_col_names, quick_output_table_row_names, quick_output_table)
+        ground_state_solver.GSE_Correspondent.print_table("Outputs", quick_output_table_col_names, quick_output_table_row_names, quick_output_table)
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -2973,7 +2978,7 @@ class ground_state_solver():
         # We estimate the error on a single-basis-state energy estimate
         N_err_est = 10
 
-        journal.enter("Estimating the error on an N=1 dataset", semaphored = True, tau_space = np.linspace(0, N_err_est, 100 + 1))
+        ground_state_solver.GSE_Correspondent.enter("Estimating the error on an N=1 dataset", semaphored = True, tau_space = np.linspace(0, N_err_est, 100 + 1))
 
         E_err_min = []
         for n in range(N_err_est):
@@ -3017,36 +3022,48 @@ class ground_state_solver():
             cur_err_sample.add_best_of_subsample(cur_subsample, condition = matrix_condiE_groundtion, reject_high_overlap = True)
             E_err_min.append(cur_err_sample.E_ground[-1])
 
-            journal.update_semaphor_event(n + 1)
+            ground_state_solver.GSE_Correspondent.update_semaphor_event(n + 1)
 
-        journal.exit("Error evaluation")"""
+        ground_state_solver.GSE_Correspondent.exit("Error evaluation")"""
 
         E_base_err = 1.0#np.std(E_err_min)
-        journal.write(f"Error on a single-state basis: {E_base_err}")
+        ground_state_solver.GSE_Correspondent.write(f"Error on a single-state basis: {E_base_err}")
 
         # --------------- We extrapolate using inverse sqrt law ----------------
         E_zero, E_zero_err = self.extrapolate_by_inverse_sqrt(csv_sol)
 
-        journal.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
+        ground_state_solver.GSE_Correspondent.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
 
 
+        # ------------------ We commit the dataset to memory ------------------
 
-        self.disk_jockey.commit_datum_bulk(dataset_label, "basis_samples", cur_sample.get_z_tensor())
-        self.disk_jockey.commit_datum_bulk(dataset_label, "result_energy_states", csv_sol)
-        self.disk_jockey.commit_metadatum(dataset_label, "result_energy_states", {
-            "E_g" : cur_sample.E_ground[-1],
-            "E_base_err" : E_base_err,
-            "E_extrapolated" : E_zero,
-            "E_extrapolated_err" : E_zero_err,
-            "duration" : calc_duration
-            })
+        # Disk Jockey
+        ds_meta = {
+                "method" : "LEGS_Zombie_cov_RSOPM_moment_matching",
+                "params" : {
+                    "N" : N,
+                    "N_sub" : N_subsample,
+                    "N_no_cov" : N_no_cov,
+                    "rs" : randomise_signs,
+                    "sym" : sym,
+                    "alpha" : alpha,
+                    "heur" : heur,
+                    "hybrid" : hybrid
+                }
+            }
+        self.commit_new_dataset(dataset_label, cur_sample, ds_meta)
+
         self.diagnostics_log.append({f"find_ground_state_LEGS_Zombie_cov_RSOPM_moment_matching ({dataset_label})" : procedure_diagnostic})
 
         self.measured_datasets.append(dataset_label)
 
-        journal.write(f"Measured datasets: {self.measured_datasets}")
+        # Aggregator
 
-        journal.exit()
+        self.save_dataset_to_aggregator(dataset_label)
+
+        ground_state_solver.GSE_Correspondent.write(f"Measured datasets: {self.measured_datasets}")
+
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_Zombie_cov_RSOPM(self, **kwargs):
@@ -3081,7 +3098,7 @@ class ground_state_solver():
         else:
             dataset_label = f"LEGS_Zombie_cov_RSOPM_{N}_{N_subsample}"
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov RSOPM\" [N = {N}, N_sub = {N_subsample}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS Zombie cov RSOPM\" [N = {N}, N_sub = {N_subsample}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -3097,7 +3114,7 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -3168,21 +3185,21 @@ class ground_state_solver():
                 np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                 ])
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "LE Zombie diag.",
             column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
             row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
             list_of_rows = diagnostic_table
             )
 
-        journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+        ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
 
         # -------------- making sure covariances dont overshadow the variances ----------------
 
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         rand_X = functions.sample_with_autocorrelation_safe(means, cov, N * N_subsample)
@@ -3201,7 +3218,7 @@ class ground_state_solver():
         convergence_sols = [self.reference_state_energy]
 
         msg = f"Conditioned sampling with ground state search on {N} states, each taken from {N_subsample} random states"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -3218,7 +3235,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -3232,9 +3249,9 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.write(f"Measured datasets: {self.measured_datasets}")
+        ground_state_solver.GSE_Correspondent.write(f"Measured datasets: {self.measured_datasets}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_LEGS_standard(self, **kwargs):
@@ -3282,7 +3299,7 @@ class ground_state_solver():
 
         dataset_label = parse_param(kwargs, "dataset_label", f"LEGS_standard_{N}_{N_subsample}_{N_no_cov}_{rs_label}_{sym}_{alpha}")
 
-        journal.enter(f"Obtaining the ground state with the method \"LEGS standard\" [N = {N}, N_sub = {N_subsample}, N_no_cov = {N_no_cov}, rs = {randomise_signs}, sym = {sym}, alpha = {alpha}, eta = {eta}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"LEGS standard\" [N = {N}, N_sub = {N_subsample}, N_no_cov = {N_no_cov}, rs = {randomise_signs}, sym = {sym}, alpha = {alpha}, eta = {eta}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -3303,23 +3320,23 @@ class ground_state_solver():
         procedure_diagnostic = []
 
         if "LE_sol" not in self.checklist:
-            journal.error(f"LEGS method requires LE solution to be known. Aborting!")
+            ground_state_solver.GSE_Correspondent.error(f"LEGS method requires LE solution to be known. Aborting!")
 
         if randomise_signs == "ai":
-            journal.write("Parameter phases are untouched after sampling.")
+            ground_state_solver.GSE_Correspondent.write("Parameter phases are untouched after sampling.")
         elif randomise_signs == "rs":
-            journal.write("Parameter signs are randomised.")
+            ground_state_solver.GSE_Correspondent.write("Parameter signs are randomised.")
         elif randomise_signs == "rp":
-            journal.write("Parameter phases are randomised.")
+            ground_state_solver.GSE_Correspondent.write("Parameter phases are randomised.")
 
         if sym == "default":
-            journal.write("Automatic symmetry determination.")
+            ground_state_solver.GSE_Correspondent.write("Automatic symmetry determination.")
             if self.HF_method == "RHF":
                 sym = "phase"
-                journal.write("Restricted HF -> magnitudes symmetrical, phases randomised.")
+                ground_state_solver.GSE_Correspondent.write("Restricted HF -> magnitudes symmetrical, phases randomised.")
             elif self.HF_method == "UHF":
                 sym = "none"
-                journal.write("Unrestricted HF -> no symmetrisation between spin-subspaces except for covariance.")
+                ground_state_solver.GSE_Correspondent.write("Unrestricted HF -> no symmetrisation between spin-subspaces except for covariance.")
 
         # We now manually sample Thouless states guided by the LE solution
         cur_sample = CS_sample(self, CS_Qubit, add_ref_state = True)
@@ -3412,14 +3429,14 @@ class ground_state_solver():
                     np.round(100 * (2 * cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)] - np.sum(np.abs(cov[spat_to_spin_idx("a", i)])) ) / cov[spat_to_spin_idx("a", i)][spat_to_spin_idx("a", i)], 1)
                     ])
 
-            journal.print_table(
+            ground_state_solver.GSE_Correspondent.print_table(
                 table_name = "LE Zombie diag.",
                 column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
                 row_names = np.arange(1, self.N_MO + 1, 1, dtype = int),
                 list_of_rows = diagnostic_table
                 )
 
-            journal.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO,:self.N_MO], "covariance matrix", dec_points = 5)
         else:
             diagnostic_table = []
             for s in ["a", "b"]:
@@ -3433,23 +3450,23 @@ class ground_state_solver():
                         np.round(100 * (2 * cov[spat_to_spin_idx(s, i)][spat_to_spin_idx(s, i)] - np.sum(np.abs(cov[spat_to_spin_idx(s, i)])) ) / cov[spat_to_spin_idx(s, i)][spat_to_spin_idx(s, i)], 1)
                         ])
 
-            journal.print_table(
+            ground_state_solver.GSE_Correspondent.print_table(
                 table_name = "LE Zombie diag.",
                 column_names = ["mean", "std", "var", "gershgorin disc", "leeway", "leeway %"],
                 row_names = np.arange(1, 2 * self.N_MO + 1, 1, dtype = int),
                 list_of_rows = diagnostic_table
                 )
 
-            journal.print_matrix(cov[:self.N_MO, :self.N_MO], "cov(a, a)", dec_points = 5)
-            journal.print_matrix(cov[:self.N_MO, self.N_MO:], "cov(a, b)", dec_points = 5)
-            journal.print_matrix(cov[self.N_MO:, self.N_MO:], "cov(b, b)", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO, :self.N_MO], "cov(a, a)", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[:self.N_MO, self.N_MO:], "cov(a, b)", dec_points = 5)
+            ground_state_solver.GSE_Correspondent.print_matrix(cov[self.N_MO:, self.N_MO:], "cov(b, b)", dec_points = 5)
 
         # -------------- making sure covariances dont overshadow the variances ----------------
 
         eigvals, eigvecs = np.linalg.eigh(cov)
         min_eigval = min(eigvals)
         if min_eigval <= 0.0:
-            journal.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
+            ground_state_solver.GSE_Correspondent.write(f"Warning: Covariance matrix is not positive-semidefinite (min eig = {min_eigval})")
 
         # We pre-sample the parameters
         # Some with cov...
@@ -3460,10 +3477,10 @@ class ground_state_solver():
         raw_Z_sample = np.zeros((2, N, N_subsample, self.N_MO), dtype = complex)
 
 
-        journal.enter("Treating phase randomisation and spin symmetrisation of sample")
+        ground_state_solver.GSE_Correspondent.enter("Treating phase randomisation and spin symmetrisation of sample")
 
         if sym == "full":
-            journal.write("Full symmetry across spin-subspaces.")
+            ground_state_solver.GSE_Correspondent.write("Full symmetry across spin-subspaces.")
 
             for n in range(N):
                 # First, the cov elements...
@@ -3475,15 +3492,15 @@ class ground_state_solver():
                     for i in range(self.N_MO):
                         raw_Z_sample[0][n][N_subsample - N_no_cov + n_sub][i] = rand_X_no_cov[n * N_no_cov + n_sub][spat_to_spin_idx("a", i)]
 
-            journal.write("Randomising parameter phases")
+            ground_state_solver.GSE_Correspondent.write("Randomising parameter phases")
             spin_symmetrical_randsign_mask = functions.randsign_mask((N, N_subsample, self.N_MO), randomise_signs)
             raw_Z_sample[0] = raw_Z_sample[0] * spin_symmetrical_randsign_mask
 
-            journal.write("Setting |Z_beta> = |Z_alpha> for each basis state")
+            ground_state_solver.GSE_Correspondent.write("Setting |Z_beta> = |Z_alpha> for each basis state")
             raw_Z_sample[1] = raw_Z_sample[0]
 
         if sym == "phase":
-            journal.write("Magnitudes symmetrical, phases randomised across spin-subspaces.")
+            ground_state_solver.GSE_Correspondent.write("Magnitudes symmetrical, phases randomised across spin-subspaces.")
 
             for n in range(N):
                 # First, the cov elements...
@@ -3497,12 +3514,12 @@ class ground_state_solver():
 
             raw_Z_sample[1] = raw_Z_sample[0]
 
-            journal.write("Randomising parameter phases")
+            ground_state_solver.GSE_Correspondent.write("Randomising parameter phases")
             raw_Z_sample = raw_Z_sample * functions.randsign_mask(raw_Z_sample.shape, randomise_signs)
 
 
         if sym == "none":
-            journal.write("No symmetrisation between spin-subspaces.")
+            ground_state_solver.GSE_Correspondent.write("No symmetrisation between spin-subspaces.")
 
             for n in range(N):
                 # First, the cov elements...
@@ -3516,10 +3533,10 @@ class ground_state_solver():
                         raw_Z_sample[0][n][N_subsample - N_no_cov + n_sub][i] = rand_X_no_cov[n * N_no_cov + n_sub][spat_to_spin_idx("a", i)]
                         raw_Z_sample[1][n][N_subsample - N_no_cov + n_sub][i] = rand_X_no_cov[n * N_no_cov + n_sub][spat_to_spin_idx("b", i)]
 
-            journal.write("Randomising parameter phases")
+            ground_state_solver.GSE_Correspondent.write("Randomising parameter phases")
             raw_Z_sample = raw_Z_sample * functions.randsign_mask(raw_Z_sample.shape, randomise_signs)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         N_vals = [1]
         convergence_sols = [self.reference_state_energy]
@@ -3531,7 +3548,7 @@ class ground_state_solver():
             max_tau =  N_subsample * ((N + 2) * (N + 1) / 2 - 1) + 1
         elif matrix_condition == "S":
             max_tau = ((N + 2) * (N + 1) / 2 - 1) + 1
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = max_tau, update_on_every_tick = True)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'sampling', width = 30, tau_space = max_tau, update_on_every_tick = True)
 
         for n in range(N):
             # We add the best out of 10 random states
@@ -3548,7 +3565,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {cur_sample.S_cond}")
 
-        calc_duration = journal.exit()
+        calc_duration = ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -3559,7 +3576,7 @@ class ground_state_solver():
         # We estimate the error on a single-basis-state energy estimate
         N_err_est = 10
 
-        sem_A = journal.enter("Estimating the error on an N=1 dataset", semaphored = True, label = 'error est.', width = 30, tau_space = (N_err_est, 100))
+        sem_A = ground_state_solver.GSE_Correspondent.enter("Estimating the error on an N=1 dataset", semaphored = True, label = 'error est.', width = 30, tau_space = (N_err_est, 100))
 
         E_err_min = []
         for n in range(N_err_est):
@@ -3603,17 +3620,17 @@ class ground_state_solver():
             cur_err_sample.add_best_of_subsample(cur_subsample, condition = matrix_condition, reject_high_overlap = True)
             E_err_min.append(cur_err_sample.E_ground[-1])
 
-            journal.semaphor_progress(S_ID = sem_A)
+            ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         E_base_err = np.std(E_err_min)
-        journal.write(f"Error on a single-state basis: {E_base_err}")
+        ground_state_solver.GSE_Correspondent.write(f"Error on a single-state basis: {E_base_err}")
 
         # --------------- We extrapolate using inverse sqrt law ----------------
         E_zero, E_zero_err = self.extrapolate_by_inverse_sqrt(csv_sol)
 
-        journal.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
+        ground_state_solver.GSE_Correspondent.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
 
 
 
@@ -3630,9 +3647,9 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.write(f"Measured datasets: {self.measured_datasets}")
+        ground_state_solver.GSE_Correspondent.write(f"Measured datasets: {self.measured_datasets}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
     def find_ground_state_from_z_tensor(self, **kwargs):
@@ -3655,7 +3672,7 @@ class ground_state_solver():
         else:
             dataset_label = f"manual_sample"
 
-        journal.enter(f"Obtaining the ground state with the method \"manual_sample\" [len of z: {len(z_tensor)}]", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining the ground state with the method \"manual_sample\" [len of z: {len(z_tensor)}]", 1)
 
 
         # Disk jockey node creation and metadata storage
@@ -3676,7 +3693,7 @@ class ground_state_solver():
         convergence_sols = []
 
         msg = f"Evaluating the Hamiltonian overlap integrals on the {N} basis states provided"
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = N * (N + 1) / 2)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = N * (N + 1) / 2)
 
         H_matrix = np.zeros((N, N), dtype = complex)
         S_matrix = np.identity(N, dtype = complex)
@@ -3696,9 +3713,9 @@ class ground_state_solver():
                 H_matrix[a][n] = self.H_overlap(cur_sample[a], cur_sample[n])
                 H_matrix[n][a] = np.conjugate(H_matrix[a][n])
 
-                journal.semaphor_progress(S_ID = sem_A)
+                ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
             H_matrix[n][n] = self.H_overlap(cur_sample[n], cur_sample[n])
-            journal.semaphor_progress(S_ID = sem_A)
+            ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
 
             N_vals.append(n + 1)
@@ -3709,7 +3726,7 @@ class ground_state_solver():
 
         procedure_diagnostic.append(f"Full sample condition number = {np.linalg.cond(S_matrix)}")
 
-        calc_duration = journal.exit()
+        calc_duration = ground_state_solver.GSE_Correspondent.exit()
 
         csv_sol = [] # list of rows
         for i in range(len(N_vals)):
@@ -3717,7 +3734,7 @@ class ground_state_solver():
 
         # Extrapolate the g.s. by inverse sqrt (the rel error has to later be multiplied by the error on a single d.p. which comes with the provided z tensor)
         E_zero, E_zero_err = self.extrapolate_by_inverse_sqrt(csv_sol)
-        journal.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
+        ground_state_solver.GSE_Correspondent.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
 
         self.disk_jockey.commit_datum_bulk(dataset_label, "basis_samples", z_tensor)
         self.disk_jockey.commit_datum_bulk(dataset_label, "result_energy_states", csv_sol)
@@ -3731,9 +3748,9 @@ class ground_state_solver():
 
         self.measured_datasets.append(dataset_label)
 
-        journal.write(f"Measured datasets: {self.measured_datasets}")
+        ground_state_solver.GSE_Correspondent.write(f"Measured datasets: {self.measured_datasets}")
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
         return(N_vals, convergence_sols)
 
 
@@ -3818,11 +3835,11 @@ class ground_state_solver():
 
         sqinv_N_space = np.array(1/np.sqrt(N_space))
 
-        #journal.write(str(sqinv_N_space) + "  " + str(E_space))
+        #ground_state_solver.GSE_Correspondent.write(str(sqinv_N_space) + "  " + str(E_space))
 
         res = sp.stats.linregress(sqinv_N_space[trim_i:], E_space[trim_i:])
 
-        #journal.write(f"For N_min = {min_N}; intercept {res.intercept} +- {res.intercept_stderr}")
+        #ground_state_solver.GSE_Correspondent.write(f"For N_min = {min_N}; intercept {res.intercept} +- {res.intercept_stderr}")
 
         #return(res.intercept, res.intercept_stderr / np.sqrt(N_space[-1] - N_space[trim_i]))
         return(res.intercept, res.intercept_stderr)
@@ -3830,21 +3847,23 @@ class ground_state_solver():
 
     def get_optimal_linfit(self, dataset_label, base_err, min_number_of_datapoints = 10):
         N_space = []
-        for row in self.disk_jockey.data_bulks[dataset_label]["result_energy_states"]:
-            N_space.append(row["N"])
+        E_space = []
+        for i in range(self.ds_samples[dataset_label].N):
+            N_space.append(i + 1)
+            E_space.append(self.ds_samples[dataset_label].E_ground[i])
         N_cutoff_space = N_space[:-10] # we don't consider cutoffs for which the number of datapoints is smaller than 10
 
-        journal.write(f"Cutoff N values range from {N_cutoff_space[0]} to {N_cutoff_space[-1]}.")
+        ground_state_solver.GSE_Correspondent.write(f"Cutoff N values range from {N_cutoff_space[0]} to {N_cutoff_space[-1]}.")
 
         E_ext_space = np.zeros(len(N_cutoff_space))
         E_ext_err_space = np.zeros(len(N_cutoff_space))
 
         for i in range(len(N_cutoff_space)):
-            cur_E_ext, cur_E_ext_err = self.extrapolate_by_inverse_sqrt(self.disk_jockey.data_bulks[dataset_label]["result_energy_states"], N_cutoff_space[i])
+            cur_E_ext, cur_E_ext_err = self.extrapolate_by_inverse_sqrt(E_space, N_cutoff_space[i])
             E_ext_space[i] = cur_E_ext
             E_ext_err_space[i] = cur_E_ext_err * base_err
 
-        journal.write("Extrapolated energy and its uncertainty calculated for each cutoff N value.")
+        ground_state_solver.GSE_Correspondent.write("Extrapolated energy and its uncertainty calculated for each cutoff N value.")
 
         # As our FINAL GUESS, we select the first datapoint (lowest cutoff) for which all subsequent datapoints are within its interval of uncertainty
         """for i in range(len(N_cutoff_space)):
@@ -3866,12 +3885,12 @@ class ground_state_solver():
 
     def get_dataset_info(self, dataset_label_list, base_err_dict = None):
 
-        journal.enter(f"Collecting info about datasets")
+        ground_state_solver.GSE_Correspondent.enter(f"Collecting info about datasets")
 
         if isinstance(dataset_label_list, str):
             dataset_label_list = [dataset_label_list]
 
-        journal.write(f"Requested datasets: {', '.join(dataset_label_list)}")
+        ground_state_solver.GSE_Correspondent.write(f"Requested datasets: {', '.join(dataset_label_list)}")
 
         res = {
             "FCI" : self.FCI_sol,
@@ -3880,10 +3899,10 @@ class ground_state_solver():
             }
 
         for dataset_label in dataset_label_list:
-            journal.enter(f"Dataset '{dataset_label}' under scrutiny")
+            ground_state_solver.GSE_Correspondent.enter(f"Dataset '{dataset_label}' under scrutiny")
             if dataset_label not in self.disk_jockey.data_nodes.keys():
-                journal.write("Dataset not found on disk.")
-                journal.exit()
+                ground_state_solver.GSE_Correspondent.write("Dataset not found on disk.")
+                ground_state_solver.GSE_Correspondent.exit()
                 continue
 
             # We find the final guess extrapolation
@@ -3891,19 +3910,19 @@ class ground_state_solver():
             final_guess_err = None
             final_guess_index = None
             if base_err_dict is not None or "E_base_err" in self.disk_jockey.metadata[dataset_label]["result_energy_states"].keys():
-                journal.enter("Meta-analysis on sqrt N linfit begins")
+                ground_state_solver.GSE_Correspondent.enter("Meta-analysis on sqrt N linfit begins")
                 if base_err_dict is None:
                     base_err = self.disk_jockey.metadata[dataset_label]["result_energy_states"]["E_base_err"]
-                    journal.write(f"Base error is {base_err} (as read from the dataset metadata)")
+                    ground_state_solver.GSE_Correspondent.write(f"Base error is {base_err} (as read from the dataset metadata)")
                 else:
                     base_err = base_err_dict[dataset_label]
-                    journal.write(f"Base error is given as {base_err}")
+                    ground_state_solver.GSE_Correspondent.write(f"Base error is given as {base_err}")
                 """N_space = []
                 for row in self.disk_jockey.data_bulks[dataset_label]["result_energy_states"]:
                     N_space.append(row["N"])
                 N_cutoff_space = N_space[:-10] # we don't consider cutoffs for which the number of datapoints is smaller than 10
 
-                journal.write(f"Cutoff N values range from {N_cutoff_space[0]} to {N_cutoff_space[-1]}.")
+                ground_state_solver.GSE_Correspondent.write(f"Cutoff N values range from {N_cutoff_space[0]} to {N_cutoff_space[-1]}.")
 
                 E_ext_space = np.zeros(len(N_cutoff_space))
                 E_ext_err_space = np.zeros(len(N_cutoff_space))
@@ -3913,16 +3932,16 @@ class ground_state_solver():
                     E_ext_space[i] = cur_E_ext
                     E_ext_err_space[i] = cur_E_ext_err * base_err
 
-                journal.write("Extrapolated energy and its uncertainty calculated for each cutoff N value.")
+                ground_state_solver.GSE_Correspondent.write("Extrapolated energy and its uncertainty calculated for each cutoff N value.")
 
                 final_guess_index = np.argmin(E_ext_err_space)
                 final_guess = E_ext_space[final_guess_index]
                 final_guess_err = E_ext_err_space[final_guess_index]"""
                 final_guess_index, final_guess, final_guess_err, final_guess_N = self.get_optimal_linfit(dataset_label, base_err)
-                journal.write(f"Lowest consistent cutoff N value is {final_guess_N}; corresponding ext. E = {final_guess:0.5f} +- {final_guess_err:0.5f}")
-                journal.exit()
+                ground_state_solver.GSE_Correspondent.write(f"Lowest consistent cutoff N value is {final_guess_N}; corresponding ext. E = {final_guess:0.5f} +- {final_guess_err:0.5f}")
+                ground_state_solver.GSE_Correspondent.exit()
             else:
-                journal.write("Base error (on an N = 1 calculation) not given; extrapolation meta-analysis skipped.")
+                ground_state_solver.GSE_Correspondent.write("Base error (on an N = 1 calculation) not given; extrapolation meta-analysis skipped.")
 
 
             # We collect the bulk
@@ -3938,59 +3957,104 @@ class ground_state_solver():
                 "duration" : self.disk_jockey.metadata[dataset_label]["result_energy_states"]["duration"],
                 "E_bulk" : E_bulk
                 }
-            journal.write(f"  -Ground state energy estimate: {res[dataset_label]['E_g']}")
+            ground_state_solver.GSE_Correspondent.write(f"  -Ground state energy estimate: {res[dataset_label]['E_g']}")
             if final_guess is not None:
-                journal.write(f"  -Lowest self-consistent extrapolated energy: {res[dataset_label]['E_extrapolated']:0.5f} +- {res[dataset_label]['E_extrapolated_err']:0.5f}")
-            journal.write(f"  -Dataset calculation duration: {functions.dtstr(res[dataset_label]['duration'])}")
-            journal.exit()
+                ground_state_solver.GSE_Correspondent.write(f"  -Lowest self-consistent extrapolated energy: {res[dataset_label]['E_extrapolated']:0.5f} +- {res[dataset_label]['E_extrapolated_err']:0.5f}")
+            ground_state_solver.GSE_Correspondent.write(f"  -Dataset calculation duration: {functions.dtstr(res[dataset_label]['duration'])}")
+            ground_state_solver.GSE_Correspondent.exit()
         return(res)
+
+    # ---------------------------- Dataset access -----------------------------
+
+    def commit_new_dataset(self, ds, ds_sample, ds_meta):
+        # Stores a measured dataset in a new disk_jockey group
+
+        if not isinstance(ds_sample, CS_sample):
+            ground_state_solver.GSE_Correspondent.error(f"ds_sample must be of type CS_sample; provided type: '{type(ds_sample)}'.", err = TypeError)
+
+        if 'method' not in ds_meta:
+            ground_state_solver.GSE_Correspondent.error(f"ds_meta missing required key 'method'. Assign a string identifier of the method used to obtain this dataset to the key.")
+        if 'params' not in ds_meta:
+            ground_state_solver.GSE_Correspondent.warning(f"ds_meta passed with no 'params' key. Are you sure you have uniquely identified the process with which this dataset was created?")
+
+        # Disk jockey node creation and metadata storage
+        self.disk_jockey.create_data_nodes({ds : {"CS_sample" : "pkl"}})
+
+        self.disk_jockey.commit_datum_bulk(ds, "CS_sample", ds_sample.dump_sample())
+        self.disk_jockey.commit_metadatum(ds, "CS_sample", ds_meta)
+
+        self.ds_samples[ds] = ds_sample
+        self.ds_samples_meta[ds] = ds_meta
+
 
     ###########################################################################
     # ----------------------------- User methods ------------------------------
     ###########################################################################
 
-    def initialise_molecule(self, mol, HF_method = "default", N_MO = None):
-        # mol is an instance of pyscf.gto.Mole
+    def initialise_molecule(self, mol, scale = 1.0, HF_method = "default", basis = 'sto-3g', N_MO = None):
+        # Performs both "mol_init" and "gto_Mole_init"
+        #
+        # mol is a key in molecules_abstract.mol_catalogue
+        # scale is the bond stretching coefficient for the molecule
         # HF_method is a magic word which determines how we calculate MOs:
         #   -"RHF": Restricted Hartree-Fock
         #   -"UHF": Unrestricted Hartree-Fock
         #   -"default": RHF if singlet mol, UHF otherwise
         # N_MO specifies the number of MOs. If None, no trimming occurs.
 
-        journal.enter("Initialising molecule", 0)
+        ground_state_solver.GSE_Correspondent.enter("Initialising molecule", 0)
 
         if "mol_init" in self.checklist:
-            journal.write("Molecule already initialised.", 1)
-            return(None)
+            ground_state_solver.GSE_Correspondent.write("Molecule already initialised.", 1)
+            if "gto_Mole_init" in self.checklist:
+                ground_state_solver.GSE_Correspondent.write("gto.Mole object already initialised.", 1)
+                return None
+            else:
+                self.initialise_gto_Mole_object()
+                return None
 
-        journal.enter("Building molecule", 1)
+        # Firstly, we identify the proper abstract molecule
+        if mol not in molecules_abstract.mol_catalogue.keys():
+            ground_state_solver.GSE_Correspondent.error(f"Molecule \"{mol}\" not known.")
 
-        # TODO move constructing molecule here so we can store just the parameters!
+        self.mol_label = mol
+        self.mol_scale = scale
+        self.mol_basis = basis
+        ground_state_solver.GSE_Correspondent.write(f"Molecule constructed on basis '{basis}' with relevant bonds stretched by a factor of {scale}.")
 
-        self.mol = mol
+        abstract_mol = molecules_abstract.mol_catalogue[mol]
+        abstract_mol.basis = basis
+
+        ground_state_solver.GSE_Correspondent.enter("Building molecule", 1)
+
+        self.mol = abstract_mol.get_gto_Mole(scale)
+
+        # We read basic mol properties
         self.S = self.mol.tot_electrons()
 
         nalpha, nbeta = self.mol.nelec
         self.S_alpha = nalpha
         self.S_beta = nbeta
+        self.mol_spin = self.mol.spin
+        self.E_nuclear = self.mol.energy_nuc()
 
         # We check if the specified number of MOs is possible for this system
         if N_MO is None:
             self.N_MO = self.mol.nao
         else:
             if N_MO > self.mol.nao:
-                journal.warning(f"Number of MOs provided ({N_MO}) larger than number of atomic orbitals ({self.mol.nao}). Maximum number chosen")
+                ground_state_solver.GSE_Correspondent.warning(f"Number of MOs provided ({N_MO}) larger than number of atomic orbitals ({self.mol.nao}). Maximum number chosen")
                 self.N_MO = self.mol.nao
             else:
                 self.N_MO = N_MO
 
         total_slater_dets = math.comb(self.N_MO, self.S_alpha) * math.comb(self.N_MO, self.S_beta)
-        total_SACs = int((self.mol.spin + 1) / (self.N_MO + 1) * math.comb(self.N_MO + 1, int((self.S - self.mol.spin) / 2)) * math.comb(self.N_MO + 1, int((self.S + self.mol.spin) / 2) + 1))
+        total_SACs = int((self.mol_spin + 1) / (self.N_MO + 1) * math.comb(self.N_MO + 1, int((self.S - self.mol_spin) / 2)) * math.comb(self.N_MO + 1, int((self.S + self.mol_spin) / 2) + 1))
         # Both must be positive (non-zero)
         if total_slater_dets <= 0:
-            journal.error(f"The number of MOs is too low; no Slater determinants can be constructed. Minimum value: {max(self.S_alpha, self.S_beta)}")
+            ground_state_solver.GSE_Correspondent.error(f"The number of MOs is too low; no Slater determinants can be constructed. Minimum value: {max(self.S_alpha, self.S_beta)}")
         if total_SACs <= 0:
-            journal.error(f"The number of MOs is too low; no spin-adapted configurations of spin {self.mol.spin} can be constructed.")
+            ground_state_solver.GSE_Correspondent.error(f"The number of MOs is too low; no spin-adapted configurations of spin {self.mol_spin} can be constructed.")
 
         # We create helpful dictionaries to describe the molecule
         self.element_to_basis = [] # [element index] = [type of element, AO index start, AO index end (non-inclusive)]
@@ -3998,51 +4062,51 @@ class ground_state_solver():
         for i in range(len(self.mol.elements)):
             self.element_to_basis.append([self.mol.elements[i], int(cur_aoslice[i][2]), int(cur_aoslice[i][3])])
 
-        journal.write(f"There are {self.mol.nao} atomic orbitals, each able to hold 2 electrons of opposing spin.", 3)
+        ground_state_solver.GSE_Correspondent.write(f"There are {self.mol.nao} atomic orbitals, each able to hold 2 electrons of opposing spin.", 3)
         if N_MO is None:
-            journal.write(f"The number of spatial molecular orbitals per spin-subspace is untrimmed and equal to the number of atomic orbitals.", 3)
+            ground_state_solver.GSE_Correspondent.write(f"The number of spatial molecular orbitals per spin-subspace is untrimmed and equal to the number of atomic orbitals.", 3)
         else:
-            journal.write(f"The number of spatial molecular orbitals per spin-subspace is set to {self.N_MO}.", 3)
-        journal.write(f"The molecule is occupied by {self.mol.tot_electrons()} electrons in total: {self.S_alpha} with spin alpha, {self.S_beta} with spin beta.", 3)
-        journal.write(f"The molecule consists of the following atoms: {self.mol.elements}", 3)
-        journal.write(f"The atomic orbitals are ordered as follows: {self.mol.ao_labels()}", 3)
-        journal.write(f"The nuclear repulsion energy is {self.mol.energy_nuc()}", 3)
+            ground_state_solver.GSE_Correspondent.write(f"The number of spatial molecular orbitals per spin-subspace is set to {self.N_MO}.", 3)
+        ground_state_solver.GSE_Correspondent.write(f"The molecule is occupied by {self.S_alpha + self.S_beta} electrons in total: {self.S_alpha} with spin alpha, {self.S_beta} with spin beta.", 3)
+        ground_state_solver.GSE_Correspondent.write(f"The molecule consists of the following atoms: {self.mol.elements}", 3)
+        ground_state_solver.GSE_Correspondent.write(f"The atomic orbitals are ordered as follows: {self.mol.ao_labels()}", 3)
+        ground_state_solver.GSE_Correspondent.write(f"The nuclear repulsion energy is {self.E_nuclear}", 3)
         #print(gto.charge("O"))
-        journal.write("-" * 20 + " Hilbert space properties " + "-" * 20)
-        assert (self.S + self.mol.spin) % 2 == 0
-        assert (self.S - self.mol.spin) % 2 == 0
-        journal.print_itemize({
+        ground_state_solver.GSE_Correspondent.write("-" * 20 + " Hilbert space properties " + "-" * 20)
+        assert (self.S + self.mol_spin) % 2 == 0
+        assert (self.S - self.mol_spin) % 2 == 0
+        ground_state_solver.GSE_Correspondent.print_itemize({
             "Total number of Slater determinants" : total_slater_dets,
             "Total number of S_z-preserving spin-adapted configurations" : total_SACs
             })
 
-        journal.write("Calculating 1e integrals", 1)
+        ground_state_solver.GSE_Correspondent.write("Calculating 1e integrals", 1)
         AO_H_one = self.mol.intor('int1e_kin', hermi = 1) + self.mol.intor('int1e_nuc', hermi = 1)
 
-        journal.write("Calculating 2e integrals", 1)
+        ground_state_solver.GSE_Correspondent.write("Calculating 2e integrals", 1)
         #self.H_two = self.mol.intor('int2e', aosym = "s1")
         AO_H_two_chemist = self.mol.intor('int2e')
         # <ij|kl> = (ik|jl)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
-        journal.enter("Performing mean-field calculations to determine the molecular orbitals", 1)
+        ground_state_solver.GSE_Correspondent.enter("Performing mean-field calculations to determine the molecular orbitals", 1)
 
         if HF_method == "RHF":
             self.HF_method = HF_method
-            journal.write("Mean field method: Restricted Hartree-Fock (selected by user)")
-            if self.mol.spin != 0:
-                journal.warning("The molecule is not a singlet, RHF is unsuitable.")
+            ground_state_solver.GSE_Correspondent.write("Mean field method: Restricted Hartree-Fock (selected by user)")
+            if self.mol_spin != 0:
+                ground_state_solver.GSE_Correspondent.warning("The molecule is not a singlet, RHF is unsuitable.")
         elif HF_method == "UHF":
             self.HF_method = HF_method
-            journal.write("Mean field method: Unrestricted Hartree-Fock (selected by user)")
+            ground_state_solver.GSE_Correspondent.write("Mean field method: Unrestricted Hartree-Fock (selected by user)")
         elif HF_method == "default":
-            if self.mol.spin == 0:
+            if self.mol_spin == 0:
                 self.HF_method = "RHF"
-                journal.write("Mean field method: Restricted Hartree-Fock (determined automatically for a singlet molecule)")
+                ground_state_solver.GSE_Correspondent.write("Mean field method: Restricted Hartree-Fock (determined automatically for a singlet molecule)")
             else:
                 self.HF_method = "UHF"
-                journal.write(f"Mean field method: Unrestricted Hartree-Fock (determined automatically for a {self.spin_label()} molecule)")
+                ground_state_solver.GSE_Correspondent.write(f"Mean field method: Unrestricted Hartree-Fock (determined automatically for a {self.spin_label()} molecule)")
 
         # We now construct AO_H_two as the coefficient tensor in second quantisation according to Szabo & Ostlund: Modern Quantum Chemistry p. 95, Eq. 2.232
         # O_2 = 0.5 * sum_ijkl <ij|kl> f\hc_i f\hc_j f_l f_k
@@ -4065,7 +4129,7 @@ class ground_state_solver():
 
         if self.HF_method == "RHF":
             # Everything is the same in both subspaces
-            journal.write("Finding the molecular orbitals using mean-field approximations", 1)
+            ground_state_solver.GSE_Correspondent.write("Finding the molecular orbitals using mean-field approximations", 1)
             self.mean_field = scf.RHF(self.mol).run(verbose = 0)
 
             self.MO_coefs["a"] = self.mean_field.mo_coeff
@@ -4074,9 +4138,9 @@ class ground_state_solver():
 
             self.MO_coefs["b"] = self.MO_coefs["a"]
             self.reference_state_energy = self.mean_field.e_tot
-            journal.write(f"Done! Reference state energy is {self.reference_state_energy:0.5f}", 1)
+            ground_state_solver.GSE_Correspondent.write(f"Done! Reference state energy is {self.reference_state_energy:0.5f}", 1)
 
-            journal.write("Transforming 1e and 2e integrals to MO basis", 3)
+            ground_state_solver.GSE_Correspondent.write("Transforming 1e and 2e integrals to MO basis", 3)
             self.MO_H_one["a"] = np.matmul(self.MO_coefs["a"].T, np.matmul(AO_H_one, self.MO_coefs["a"]))
             self.MO_H_one["b"] = self.MO_H_one["a"]
             MO_H_two_packed = ao2mo.kernel(AO_H_two_chemist, self.MO_coefs["a"])
@@ -4086,13 +4150,9 @@ class ground_state_solver():
             self.MO_H_two["b"] = self.MO_H_two["a"]
             self.MO_H_two["ab"] = self.MO_H_two["a"]
 
-            # We construct the second quantised space as occupied \oplus unoccupied orbitals
-            occ_orbs_alpha = [i for i, o in enumerate(self.mean_field.mo_occ) if o > 0]
-            occ_orbs_beta = occ_orbs_alpha
-
         elif self.HF_method == "UHF":
             # Coefs and exchange intergrals differ for the two subspaces
-            journal.write("Finding the molecular orbitals using mean-field approximations", 1)
+            ground_state_solver.GSE_Correspondent.write("Finding the molecular orbitals using mean-field approximations", 1)
             mf_object = scf.UHF(self.mol)
 
             mf_object.init_guess = 'atom'  # Atomic initial guess. If doesn't work, run RHF first and then use its result as the initial guess
@@ -4117,9 +4177,9 @@ class ground_state_solver():
             self.MO_coefs["b"] = self.MO_coefs["b"][:, :self.N_MO]
 
             self.reference_state_energy = self.mean_field.e_tot
-            journal.write(f"Done! Reference state energy is {self.reference_state_energy:0.5f}", 1)
+            ground_state_solver.GSE_Correspondent.write(f"Done! Reference state energy is {self.reference_state_energy:0.5f}", 1)
 
-            journal.write("Transforming 1e and 2e integrals to MO basis", 3)
+            ground_state_solver.GSE_Correspondent.write("Transforming 1e and 2e integrals to MO basis", 3)
             self.MO_H_one["a"] = np.matmul(self.MO_coefs["a"].T, np.matmul(AO_H_one, self.MO_coefs["a"]))
             self.MO_H_one["b"] = np.matmul(self.MO_coefs["b"].T, np.matmul(AO_H_one, self.MO_coefs["b"]))
             MO_H_two_packed_alpha = ao2mo.kernel(AO_H_two_chemist, self.MO_coefs["a"])
@@ -4134,18 +4194,62 @@ class ground_state_solver():
             self.MO_H_two["b"] = MO_H_two_chemist_beta.transpose(0, 2, 1, 3)
             self.MO_H_two["ab"] = MO_H_two_chemist_ab.transpose(0, 2, 1, 3)
 
+        ground_state_solver.GSE_Correspondent.exit()
+
+        #self.test_reference_state()
+
+        self.user_actions += f"initialise_molecule [HF_method = \"{HF_method}\", N_MO = {N_MO}]\n"
+        mol_structure_bulk = {
+            "atom" : self.mol.atom, # TODO do we even need this?
+            "basis" : self.mol.basis,
+            "spin" : self.mol_spin
+            }
+        mode_structure_bulk = {
+            "N_MO" : self.N_MO,
+            "S_alpha" : self.S_alpha,
+            "S_beta" : self.S_beta,
+            "HF_method" : self.HF_method,
+            "MO_coefs" : self.MO_coefs,
+            "MO_H_one" : self.MO_H_one,
+            "MO_H_two" : self.MO_H_two,
+            "E_nuc" : self.E_nuclear,
+            "E_ref" : self.reference_state_energy
+            }
+        self.disk_jockey.commit_datum_bulk("molecule", "mol_structure", mol_structure_bulk)
+        self.disk_jockey.commit_datum_bulk("molecule", "mode_structure", mode_structure_bulk)
+
+        self.disk_jockey.commit_metadatum("molecule", "mol_structure", {
+            'mol' : self.mol_label,
+            'scale' : self.mol_scale,
+            'HF_method' : self.HF_method,
+            'basis' : self.mol_basis,
+            'N_MO' : self.N_MO
+            })
+        # TODO make this neater: keep all little things in one json dict (with meta being the initialise_molecule arguments) and store the ndarrays in separate nda-type files
+
+        self.check_off("mol_init")
+        self.check_off("gto_Mole_init")
+
+        self.update_mol_aggregator_default_values()
+
+        ground_state_solver.GSE_Correspondent.exit()
+
+    def test_reference_state(self):
+
+        if self.HF_method == "RHF":
             # We construct the second quantised space as occupied \oplus unoccupied orbitals
+            occ_orbs_alpha = [i for i, o in enumerate(self.mean_field.mo_occ) if o > 0]
+            occ_orbs_beta = occ_orbs_alpha
+        if self.HF_method == "UHF":
             occ_orbs_alpha = [i for i, o in enumerate(self.mean_field.mo_occ[0]) if o > 0]
             occ_orbs_beta = [i for i, o in enumerate(self.mean_field.mo_occ[1]) if o > 0]
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.enter("Reference state analysis", 4)
+        ground_state_solver.GSE_Correspondent.write(f"Occupied orbitals:", 4)
+        ground_state_solver.GSE_Correspondent.write(f"  -in the spin-alpha subspace: {occ_orbs_alpha}", 4)
+        ground_state_solver.GSE_Correspondent.write(f"  -in the spin-beta subspace:  {occ_orbs_beta}", 4)
 
-        journal.enter("Reference state analysis", 4)
-        journal.write(f"Occupied orbitals:", 4)
-        journal.write(f"  -in the spin-alpha subspace: {occ_orbs_alpha}", 4)
-        journal.write(f"  -in the spin-beta subspace:  {occ_orbs_beta}", 4)
-
-        """journal.write("Testing each CS type Hamiltonian overlap evaluation against the reference state")
+        ground_state_solver.GSE_Correspondent.write("Testing each CS type Hamiltonian overlap evaluation against the reference state")
         for CS_type in self.coherent_state_types.keys():
             null_state_alpha = self.coherent_state_types[CS_type].null_state(self.N_MO, self.S_alpha)
             null_state_beta = self.coherent_state_types[CS_type].null_state(self.N_MO, self.S_beta)
@@ -4155,62 +4259,159 @@ class ground_state_solver():
                 nse_comment = "agrees"
             else:
                 nse_comment = "disagrees"
-            journal.write(f"  -For {CS_type}: E_ref = {null_state_direct_self_energy:0.5f}, which {nse_comment} with the true value", 4)"""
-        journal.exit() # exits reference state analysis
+            ground_state_solver.GSE_Correspondent.write(f"  -For {CS_type}: E_ref = {null_state_direct_self_energy:0.5f}, which {nse_comment} with the true value", 4)
+        ground_state_solver.GSE_Correspondent.exit() # exits reference state analysis
 
-        self.user_actions += f"initialise_molecule [HF_method = \"{HF_method}\", N_MO = {N_MO}]\n"
-        mol_structure_bulk = {
-            "atom" : self.mol.atom,
-            "basis" : self.mol.basis,
-            "spin" : self.mol.spin
-            }
-        mode_structure_bulk = {
-            "N_MO" : self.N_MO,
-            "S_alpha" : self.S_alpha,
-            "S_beta" : self.S_beta,
-            "HF_method" : self.HF_method,
-            "MO_coefs" : self.MO_coefs,
-            "MO_H_one" : self.MO_H_one,
-            "MO_H_two" : self.MO_H_two
-            }
-        self.disk_jockey.commit_datum_bulk("molecule", "mol_structure", mol_structure_bulk)
-        self.disk_jockey.commit_datum_bulk("molecule", "mode_structure", mode_structure_bulk)
+    def load_mol_properties(self):
+        # Performs "mol_init".
+        # Reads mol properties from disk_jockey.
+
+        ground_state_solver.GSE_Correspondent.enter("Loading molecule properties")
+
+        if "mol_init" in self.checklist:
+            ground_state_solver.GSE_Correspondent.warning("Molecule properties already loaded.", 1)
+            ground_state_solver.GSE_Correspondent.exit()
+            return None
+
+        # mol structure bulk
+        self.mol_spin = self.disk_jockey.data_bulks["molecule"]["mol_structure"]["spin"]
+
+        self.mol_label = self.disk_jockey.metadata["molecule"]["mol_structure"]["mol"]
+        self.mol_scale = self.disk_jockey.metadata["molecule"]["mol_structure"]["scale"]
+        self.mol_basis = self.disk_jockey.metadata["molecule"]["mol_structure"]["basis"]
+
+
+        ground_state_solver.GSE_Correspondent.write(f"Molecule constructed on basis '{self.mol_basis}' with relevant bonds stretched by a factor of {self.mol_scale}.")
+
+        # mode structure bulk
+        self.N_MO = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["N_MO"]
+        self.HF_method = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["HF_method"]
+
+        self.S_alpha = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["S_alpha"]
+        self.S_beta = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["S_beta"]
+        self.S = self.S_alpha + self.S_beta
+
+        self.MO_coefs = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["MO_coefs"]
+        self.MO_H_one = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["MO_H_one"]
+        self.MO_H_two = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["MO_H_two"]
+        self.E_nuclear = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["E_nuc"]
+        self.reference_state_energy = self.disk_jockey.data_bulks["molecule"]["mode_structure"]["E_ref"]
+
+
+        total_slater_dets = math.comb(self.N_MO, self.S_alpha) * math.comb(self.N_MO, self.S_beta)
+        total_SACs = int((self.mol_spin + 1) / (self.N_MO + 1) * math.comb(self.N_MO + 1, int((self.S - self.mol_spin) / 2)) * math.comb(self.N_MO + 1, int((self.S + self.mol_spin) / 2) + 1))
+
+        ground_state_solver.GSE_Correspondent.write(f"The molecule is occupied by {self.S} electrons in total: {self.S_alpha} with spin alpha, {self.S_beta} with spin beta.", 3)
+        ground_state_solver.GSE_Correspondent.write(f"The nuclear repulsion energy is {self.E_nuclear}", 3)
+        #print(gto.charge("O"))
+        ground_state_solver.GSE_Correspondent.write("-" * 20 + " Hilbert space properties " + "-" * 20)
+        assert (self.S + self.mol_spin) % 2 == 0
+        assert (self.S - self.mol_spin) % 2 == 0
+        ground_state_solver.GSE_Correspondent.print_itemize({
+            "Total number of Slater determinants" : total_slater_dets,
+            "Total number of S_z-preserving spin-adapted configurations" : total_SACs
+            })
 
         self.check_off("mol_init")
 
-        journal.exit()
+        self.update_mol_aggregator_default_values()
+
+        ground_state_solver.GSE_Correspondent.exit()
+
+    def initialise_gto_Mole_object(self):
+        # Performs "gto_Mole_init".
+        # Rquires "mol_init" to be performed first.
+        #
+        # Created properties:
+        #   -self.mol: a gto.Mole object
+        #   -self.mean_field:
+        if "mol_init" not in self.checklist:
+            ground_state_solver.GSE_Correspondent.write("gto.Mole object requires molecular properties to be initialised first.", 1)
+            return None
+        if "gto_Mole_init" in self.checklist:
+            # This should announce itself at only high verbosity, since this method is called automatically at the start of every method which requires self.mol
+            ground_state_solver.GSE_Correspondent.write("gto.Mole object already built.", 15)
+            return None
+
+        ground_state_solver.GSE_Correspondent.enter("Building gto.Mole object", 1)
+
+        self.mol_label = mol
+        self.mol_scale = scale
+        self.mol_basis = basis
+        ground_state_solver.GSE_Correspondent.write(f"Molecule constructed on basis '{basis}' with relevant bonds stretched by a factor of {scale}.")
+
+        abstract_mol = molecules_abstract.mol_catalogue[self.mol_label]
+        abstract_mol.basis = self.mol_basis
+
+        self.mol = abstract_mol.get_gto_Mole(self.mol_scale)
+
+        ground_state_solver.GSE_Correspondent.exit()
+
+        ground_state_solver.GSE_Correspondent.enter("Performing mean field calculations")
+        if self.HF_method == "RHF":
+            # Everything is the same in both subspaces
+            self.mean_field = scf.RHF(self.mol).run(verbose = 0)
+            ground_state_solver.GSE_Correspondent.enter("Mean field calculation performed using the Restricted Hartree Fock method.")
+        elif self.HF_method == "UHF":
+            # Coefs and exchange intergrals differ for the two subspaces
+            ground_state_solver.GSE_Correspondent.write("Finding the molecular orbitals using mean-field approximations", 1)
+            mf_object = scf.UHF(self.mol)
+
+            mf_object.init_guess = 'atom'  # Atomic initial guess. If doesn't work, run RHF first and then use its result as the initial guess
+            mf_object.conv_tol = 1e-10 # Tighter convergence
+
+            self.mean_field = mf_object.run(verbose = 0)
+            ground_state_solver.GSE_Correspondent.enter("Mean field calculation performed using the Unrestricted Hartree Fock method.")
+
+        ground_state_solver.GSE_Correspondent.exit()
+
+        self.check_off("gto_Mole_init")
+
+    def update_mol_aggregator_default_values(self):
+        if 'mol_init' not in self.checklist:
+            ground_state_solver.GSE_Correspondent.error("Cannot update Aggregator default values for molecular properties without initialising the molecule.")
+        self.aggregator.set_default_values({
+                'mol' : self.mol_label,
+                'scale' : self.mol_scale,
+                'HF_method' : self.HF_method,
+                'basis' : self.mol_basis,
+                'N_MO' : self.N_MO,
+                'E_ref' : self.reference_state_energy
+            })
+
 
     def full_CI_sol(self):
         self.user_actions += f"full_CI_sol\n"
 
-        journal.enter("Performing SCF on full CI", 0)
+        ground_state_solver.GSE_Correspondent.enter("Performing SCF on full CI", 0)
 
         if "full_CI_sol" in self.checklist:
             print("Full CI by PySCF already performed.")
             return(self.FCI_sol)
 
+        self.initialise_gto_Mole_object()
 
         if self.HF_method == "RHF":
             cisolver = fci.FCI(self.mol, self.MO_coefs["a"])
         elif self.HF_method == "UHF":
             cisolver = fci.FCI(self.mol, (self.MO_coefs["a"], self.MO_coefs["b"]))
         else:
-            journal.write("WARNING: Unknown HF method, cannot run full CI calculation.")
+            ground_state_solver.GSE_Correspondent.write("WARNING: Unknown HF method, cannot run full CI calculation.")
             return(None)
 
-        journal.write("FCI solver initialised", 0)
+        ground_state_solver.GSE_Correspondent.write("FCI solver initialised", 0)
         FCI_start_time = time.time()
         self.FCI_sol["E"], raw_ci_sol = cisolver.kernel()
         self.FCI_sol["duration"] = time.time() - FCI_start_time
 
-        journal.write(f"FCI calculation duration: {functions.dtstr(self.FCI_sol['duration'])}", 0)
+        ground_state_solver.GSE_Correspondent.write(f"FCI calculation duration: {functions.dtstr(self.FCI_sol['duration'])}", 0)
 
         # We convert the raw_ci_sol object (which is an FCIvector) into a dict
         # with tuples as keys (tuples represent occupancy strings)
 
         self.FCI_sol["sol"] = {}
 
-        journal.write("Regularising solution as a dict of tuples", 3)
+        ground_state_solver.GSE_Correspondent.write("Regularising solution as a dict of tuples", 3)
         for a in range(raw_ci_sol.shape[0]):
             for b in range(raw_ci_sol.shape[1]):
                 alpha_occ = self.occ_str_to_occ_tuple("{0:b}".format(fci.cistring.addr2str(self.N_MO, self.S_alpha, a)))
@@ -4220,8 +4421,10 @@ class ground_state_solver():
 
         self.check_off("full_CI_sol")
 
-        journal.write(f"Ground state energy as calculated by SCF (full configuration) = {self.FCI_sol['E']:0.5f}", 0)
-        journal.exit()
+        self.aggregator.set_default_value('E_FCI', self.FCI_sol['E'])
+
+        ground_state_solver.GSE_Correspondent.write(f"Ground state energy as calculated by SCF (full configuration) = {self.FCI_sol['E']:0.5f}", 0)
+        ground_state_solver.GSE_Correspondent.exit()
         return(self.FCI_sol)
 
 
@@ -4281,7 +4484,7 @@ class ground_state_solver():
             if self.HF_method == "RHF":
                 spin = "a" # doesn't matter
             else:
-                journal.write("WARNING: Called mode_exchange_energy without specifying spin when Hilbert space is not assumed to be spin-symmetrical. Returning None", 0)
+                ground_state_solver.GSE_Correspondent.write("WARNING: Called mode_exchange_energy without specifying spin when Hilbert space is not assumed to be spin-symmetrical. Returning None", 0)
                 return(None)
 
         # m_i/f are lists of either one mode index (single electron exchange) or two mode indices (two electron exchange)
@@ -4317,7 +4520,7 @@ class ground_state_solver():
                 # beta
                 H_one_term += self.mode_exchange_energy([p], [q], "b") * W_beta[p][q] * alpha_overlap
 
-        H_two_term = 0.0
+        H_two_same_term = 0.0
 
         # equal spin
         c_pairs = functions.subset_indices(np.arange(self.N_MO), 2)
@@ -4339,14 +4542,15 @@ class ground_state_solver():
                 prefactor_same_spin_beta = 1.0 * (self.mode_exchange_energy([i, j], [k, l], "b") - self.mode_exchange_energy([i, j], [l, k], "b"))
 
                 # alpha alpha
-                H_two_term += prefactor_same_spin_alpha * pair_a[0].norm_overlap(pair_b[0], [j, i], [l, k]) * beta_overlap
+                H_two_same_term += prefactor_same_spin_alpha * pair_a[0].norm_overlap(pair_b[0], [j, i], [l, k]) * beta_overlap
 
                 # beta beta
-                H_two_term += prefactor_same_spin_beta * pair_a[1].norm_overlap(pair_b[1], [j, i], [l, k]) * alpha_overlap
+                H_two_same_term += prefactor_same_spin_beta * pair_a[1].norm_overlap(pair_b[1], [j, i], [l, k]) * alpha_overlap
 
                 #upup += prefactor_same_spin_alpha * pair_a[0].norm_overlap(pair_b[0], [j, i], [l, k]) * beta_overlap
                 #downdown += prefactor_same_spin_beta * pair_a[1].norm_overlap(pair_b[1], [j, i], [l, k]) * alpha_overlap
 
+        H_two_diff_term = 0.0
         # opposite spin
         for i in range(self.N_MO):
             for j in range(self.N_MO):
@@ -4358,30 +4562,124 @@ class ground_state_solver():
                         prefactor_beta_alpha = 0.5 * self.mode_exchange_energy([j, i], [l, k], "ab")
 
                         # alpha beta
-                        #H_two_term += prefactor * pair_a[0].norm_overlap(pair_b[0], [i], [k]) * pair_a[1].norm_overlap(pair_b[1], [j], [l])
-                        H_two_term += prefactor_alpha_beta * W_alpha[i][k] * W_beta[j][l]
+                        #H_two_diff_term += prefactor * pair_a[0].norm_overlap(pair_b[0], [i], [k]) * pair_a[1].norm_overlap(pair_b[1], [j], [l])
+                        H_two_diff_term += prefactor_alpha_beta * W_alpha[i][k] * W_beta[j][l]
 
                         # beta alpha
-                        #H_two_term += prefactor * pair_a[0].norm_overlap(pair_b[0], [j], [l]) * pair_a[1].norm_overlap(pair_b[1], [i], [k])
-                        H_two_term += prefactor_beta_alpha * W_alpha[j][l] * W_beta[i][k]
+                        #H_two_diff_term += prefactor * pair_a[0].norm_overlap(pair_b[0], [j], [l]) * pair_a[1].norm_overlap(pair_b[1], [i], [k])
+                        H_two_diff_term += prefactor_beta_alpha * W_alpha[j][l] * W_beta[i][k]
 
                         #mixed += prefactor_alpha_beta * W_alpha[i][k] * W_beta[j][l] + prefactor_beta_alpha * W_alpha[j][l] * W_beta[i][k]
 
+        H_nuc = self.E_nuclear * alpha_overlap * beta_overlap
 
-        #print(H_one_term, H_two_term)
-        #print("Up-up:", upup)
-        #print("Down-down:", downdown)
-        #print("Mixed spin:", mixed)
+        return H_one_term + H_two_same_term + H_two_diff_term + H_nuc
 
-        H_nuc = self.mol.energy_nuc() * alpha_overlap * beta_overlap
-        return(H_one_term + H_two_term + H_nuc)
+    def H_overlap_OBV_with_CS(self, obvec, cspair):
+        # obvec is an instance of OBV
+        # cspair is a list/tuple of coherent-state-like objects
+
+        obvec_occ = obvec.occ_to_rep('occ')
+
+        alpha_overlap = cspair[0].component(obvec_occ[0])
+        beta_overlap = cspair[1].component(obvec_occ[1])
+
+        # To speed up cross-spin two-electron matrix elements, we prepare a matrix of all first-order sequence overlaps
+        W_alpha = np.zeros((self.N_MO, self.N_MO), dtype=complex) # [i][j] = < OBV_a | c_i a_j | z_a >
+        W_beta = np.zeros((self.N_MO, self.N_MO), dtype=complex) # [i][j] = < OBV_b | c_i a_j | z_b >
+
+        # const term
+
+        H_total = self.E_nuclear * alpha_overlap * beta_overlap
+
+        # one-electron exchange terms
+
+        for p in range(self.N_MO):
+            for q in range(self.N_MO):
+                # < OBV | c_p,a/b a_q,a/b | z >
+                # We first calculate
+                #   | OBV' > = c_q,a/b a_p,a/b | OBV >
+
+                # alpha
+                alt_occ_a = OBV(obvec, c = ((q,), ()), a = ((p,), ()))
+                W_alpha[p][q] = alt_occ_a.sig * cspair[0].component(alt_occ_a.occ[0])
+                H_total += self.mode_exchange_energy([p], [q], "a") * W_alpha[p][q] * beta_overlap
+                # beta
+                alt_occ_b = OBV(obvec, c = ((), (q,)), a = ((), (p,)))
+                W_beta[p][q] = alt_occ_b.sig * cspair[1].component(alt_occ_b.occ[1])
+                H_total += self.mode_exchange_energy([p], [q], "b") * W_beta[p][q] * alpha_overlap
+
+        # two-electron exchange terms
+
+        # equal spin
+        c_pairs = functions.subset_indices(np.arange(self.N_MO), 2)
+        a_pairs = functions.subset_indices(np.arange(self.N_MO), 2)
+        for c_pair in c_pairs:
+            for a_pair in a_pairs:
+
+                i = c_pair[0]
+                j = c_pair[1]
+                k = a_pair[0]
+                l = a_pair[1]
+
+                # We calculate < OBV | c_i c_j a_k a_l | z >
+
+                prefactor_same_spin_alpha = 1.0 * (self.mode_exchange_energy([i, j], [k, l], "a") - self.mode_exchange_energy([i, j], [l, k], "a"))
+                prefactor_same_spin_beta = 1.0 * (self.mode_exchange_energy([i, j], [k, l], "b") - self.mode_exchange_energy([i, j], [l, k], "b"))
+
+                # alpha alpha
+                alt_occ_a = OBV(obvec, c = ((i, j), ()), a = ((k, l), ()))
+                H_total += prefactor_same_spin_alpha * alt_occ_a.sig * cspair[0].component(alt_occ_a.occ[0]) * beta_overlap
+
+                # beta beta
+                alt_occ_b = OBV(obvec, c = ((), (i, j)), a = ((), (k, l)))
+                H_total += prefactor_same_spin_beta * alt_occ_b.sig * cspair[1].component(alt_occ_b.occ[1]) * alpha_overlap
+
+        # opposite spin
+        for i in range(self.N_MO):
+            for j in range(self.N_MO):
+                for k in range(self.N_MO):
+                    for l in range(self.N_MO):
+                        # We calculate < OBV | c_j,q c_i,p a_k,p a_l,q | z > for both mixed cases:
+                        #   - p = a, q = b (alpha beta)
+                        #   - p = b, q = a (beta alpha)
+                        # In both cases this is equivalent to < OBV_p | c_i a_k | z_p > . < OBV_q | c_j a_l | z_q >
+
+                        prefactor_alpha_beta = 0.5 * self.mode_exchange_energy([i, j], [k, l], "ab")
+                        prefactor_beta_alpha = 0.5 * self.mode_exchange_energy([j, i], [l, k], "ab")
+
+                        # alpha beta
+                        H_total += prefactor_alpha_beta * W_alpha[i][k] * W_beta[j][l]
+
+                        # beta alpha
+                        H_total += prefactor_beta_alpha * W_alpha[j][l] * W_beta[i][k]
+
+        return H_total
+
+    # Now for the full LE overlaps
+
+    def LE_overlap(self, cspair):
+        # returns < LE | z >
+        # cspair = (CS object, CS object)
+        res = 0.0
+        for obvec, coef in self.LE_sol['sol'].v.items():
+            res += np.conjugate(coef) * cspair[0].component(obvec[0]) * cspair[1].component(obvec[1])
+        return res
+
+    def LE_H_overlap(self, cspair):
+        # returns < LE | H | z >
+        # cspair = (CS object, CS object)
+        res = 0.0
+        for obvec, coef in self.LE_sol['H_LE'].v.items():
+            res += np.conjugate(coef) * cspair[0].component(obvec[0]) * cspair[1].component(obvec[1])
+        return res
 
 
     def find_ground_state(self, method, **kwargs):
         if method in self.find_ground_state_methods.keys():
             return(self.find_ground_state_methods[method](**kwargs))
         else:
-            journal.write(f"ERROR: Unknown ground state method {method}. Available methods: {self.find_ground_state_methods.keys()}")
+            ground_state_solver.GSE_Correspondent.write(f"ERROR: Unknown ground state method {method}. Available methods: {self.find_ground_state_methods.keys()}")
             return(None)
 
     ###########################################################################
@@ -4668,12 +4966,12 @@ class ground_state_solver():
         #   -The norm squared of the ci_sol projection onto these states (None
         #    if unknown)
 
-        journal.enter(f"Obtaining all states with one excitation on both spin subspaces", 8)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining all states with one excitation on both spin subspaces", 8)
 
         # First, check if there are any such states
         if min(self.S_alpha, self.N_MO - self.S_alpha) < 1 or min(self.S_beta, self.N_MO - self.S_beta) < 1:
-            journal.write("No excitation allowed on one of the spin subspaces.", 9)
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.write("No excitation allowed on one of the spin subspaces.", 9)
+            ground_state_solver.GSE_Correspondent.exit()
             return([])
 
         res = []
@@ -4688,8 +4986,8 @@ class ground_state_solver():
                                 (1,) * k + (0,) + (1,) * (self.S_beta - 1 - k) + (0,) * l + (1,)
                             ))
 
-        journal.write(f"Obtained {len(res)} such states.", 9)
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Obtained {len(res)} such states.", 9)
+        ground_state_solver.GSE_Correspondent.exit()
         return(res)
 
     def get_states_by_excitation_number(self, N_exc_a, N_exc_b, form = "tuple"):
@@ -4698,12 +4996,12 @@ class ground_state_solver():
         # N_exc_a: number of excitations in the spin-alpha subspace
         # N_exc_b: number of excitations in the spin-beta subspace
 
-        journal.enter(f"Obtaining all states with {N_exc_a} excitations on spin-alpha and {N_exc_b} excitations on spin-beta", 4)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining all states with {N_exc_a} excitations on spin-alpha and {N_exc_b} excitations on spin-beta", 4)
 
         # First, check if there are any such states
         if min(self.S_alpha, self.N_MO - self.S_alpha) < N_exc_a or min(self.S_beta, self.N_MO - self.S_beta) < N_exc_b:
-            journal.write("Number of excitations is too large. No such states exist.", 5)
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.write("Number of excitations is too large. No such states exist.", 5)
+            ground_state_solver.GSE_Correspondent.exit()
             return([])
 
         a_from = functions.subset_indices(np.arange(self.S_alpha), N_exc_a)
@@ -4729,8 +5027,8 @@ class ground_state_solver():
                         else:
                             res.append(cur_state)
 
-        journal.write(f"Obtained {len(res)} such states.", 5)
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Obtained {len(res)} such states.", 5)
+        ground_state_solver.GSE_Correspondent.exit()
         return(res)
 
     def get_top_single_excitation_states(self, N_top = 10):
@@ -4742,15 +5040,15 @@ class ground_state_solver():
         #    if unknown)
 
         if N_top is None:
-            journal.enter(f"Obtaining all states with one excitation in total", 4)
+            ground_state_solver.GSE_Correspondent.enter(f"Obtaining all states with one excitation in total", 4)
         else:
             N_top_a = min(N_top, self.S_alpha * (self.N_MO - self.S_alpha))
             N_top_b = min(N_top, self.S_beta * (self.N_MO - self.S_beta))
-            journal.enter(f"Obtaining top ({N_top_a}, {N_top_b}) states with one excitation in spin (alpha, beta) as measured by overlap in true ground state", 4)
+            ground_state_solver.GSE_Correspondent.enter(f"Obtaining top ({N_top_a}, {N_top_b}) states with one excitation in spin (alpha, beta) as measured by overlap in true ground state", 4)
 
         if "full_CI_sol" not in self.checklist:
-            journal.warning("Full CI ground state solution has not been found yet. Aborting!")
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.warning("Full CI ground state solution has not been found yet. Aborting!")
+            ground_state_solver.GSE_Correspondent.exit()
             return None
 
         res = [[], []] #[0/1][i] = [n_sq, key, prom_label]; ordered by n_sq desc.
@@ -4812,8 +5110,8 @@ class ground_state_solver():
                     res[1].append(cur_state_beta)
 
 
-        journal.write(f"Obtained ({len(res[0])}, {len(res[1])}) such states.", 5)
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Obtained ({len(res[0])}, {len(res[1])}) such states.", 5)
+        ground_state_solver.GSE_Correspondent.exit()
         return(res, (self.S_alpha * (self.N_MO - self.S_alpha), self.S_beta * (self.N_MO - self.S_beta)), (total_norm_squared_projection_a, total_norm_squared_projection_b))
 
     def get_top_simultaneously_excited_states(self, N_top = 10):
@@ -4825,14 +5123,14 @@ class ground_state_solver():
         #    if unknown)
 
         if N_top is None:
-            journal.enter(f"Obtaining all states with one excitation on both spin subspaces", 4)
+            ground_state_solver.GSE_Correspondent.enter(f"Obtaining all states with one excitation on both spin subspaces", 4)
         else:
             N_top = min(N_top, self.S_alpha * (self.N_MO - self.S_alpha) * self.S_beta * (self.N_MO - self.S_beta))
-            journal.enter(f"Obtaining top {N_top} states with one excitation on both spin subspaces as measured by overlap in true ground state", 4)
+            ground_state_solver.GSE_Correspondent.enter(f"Obtaining top {N_top} states with one excitation on both spin subspaces as measured by overlap in true ground state", 4)
 
         if "full_CI_sol" not in self.checklist:
-            journal.warning("Full CI ground state solution has not been found yet. Aborting!")
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.warning("Full CI ground state solution has not been found yet. Aborting!")
+            ground_state_solver.GSE_Correspondent.exit()
             return None
 
         res = [] #[i] = [n_sq, key, prom_label]; ordered by n_sq desc.
@@ -4869,8 +5167,8 @@ class ground_state_solver():
                             res.append((cur_state_alpha, cur_state_beta))
 
 
-        journal.write(f"Obtained {len(res)} such states.", 5)
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Obtained {len(res)} such states.", 5)
+        ground_state_solver.GSE_Correspondent.exit()
         return(res, self.S_alpha * (self.N_MO - self.S_alpha) * self.S_beta * (self.N_MO - self.S_beta), total_norm_squared_projection)
 
 
@@ -4925,7 +5223,7 @@ class ground_state_solver():
         self.LE_description["label"] = "Closed-shell states differing from the HF state by one shell at most"
 
 
-        journal.enter("Solving on a single-excitation closed-shell basis", 1)
+        ground_state_solver.GSE_Correspondent.enter("Solving on a single-excitation closed-shell basis", 1)
 
         self.user_actions += f"find_LE_solution_SECS [MOs considered: {act_M}]\n"
 
@@ -4935,7 +5233,7 @@ class ground_state_solver():
         basis = [[ref_state, ref_state]]
 
 
-        journal.write(f"Obtaining the SECS basis.", 1)
+        ground_state_solver.GSE_Correspondent.write(f"Obtaining the SECS basis.", 1)
 
         for a in range(act_M - self.S_alpha):
             for b in range(self.S_alpha):
@@ -4944,12 +5242,12 @@ class ground_state_solver():
                 cur_state[b] = 0
                 basis.append([cur_state, cur_state])
 
-        journal.write(f"SECS basis of length {len(basis)} obtained.", 1)
+        ground_state_solver.GSE_Correspondent.write(f"SECS basis of length {len(basis)} obtained.", 1)
 
         H = np.zeros((len(basis), len(basis)))
         msg = f"Explicit Hamiltonian evaluation on SECS basis"
 
-        sem_A = journal.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = len(basis) * (len(basis) + 1) / 2)
+        sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = len(basis) * (len(basis) + 1) / 2)
 
         for a in range(len(basis)):
             # Here the diagonal <Z_a|H|Z_a>
@@ -4957,7 +5255,7 @@ class ground_state_solver():
             assert cur_H_overlap.imag < 1e-08
             H[a][a] = cur_H_overlap.real
 
-            journal.semaphor_progress(S_ID = sem_A)
+            ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
             # Here the off-diagonal, using the fact that H is a Hermitian matrix
             for b in range(a):
@@ -4967,16 +5265,16 @@ class ground_state_solver():
                 H[a][b] = cur_H_overlap.real
                 H[b][a] = H[a][b] # np.conjugate(H[a][b])
 
-                journal.semaphor_progress(S_ID = sem_A)
+                ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         energy_levels, energy_states = np.linalg.eig(H)
         ground_state_index = np.argmin(energy_levels)
         ground_state_energy = energy_levels[ground_state_index]
         ground_state_vector = energy_states[:,ground_state_index] # note that energy_states consist of column vectors, not row vectors
 
-        journal.write(f"Ground state energy: {ground_state_energy} (compare to full CI: {self.FCI_sol['E']})", 1)
+        ground_state_solver.GSE_Correspondent.write(f"Ground state energy: {ground_state_energy} (compare to full CI: {self.FCI_sol['E']})", 1)
 
         # Mark as solved
         self.check_off("LE_sol")
@@ -4986,15 +5284,8 @@ class ground_state_solver():
         for i in range(len(basis)):
             self.LE_sol[self.occ_list_to_prom_tuple(basis[i][0], basis[i][1])] = ground_state_vector[i]
 
-        # Derived properties
-        if "skip_properties" in kwargs:
-            if kwargs["skip_properties"] == False:
-                self.derive_LE_property_reduction_matrix()
-        else:
-            self.derive_LE_property_reduction_matrix()
-
-        journal.write(f"Success!", 1)
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Success!", 1)
+        ground_state_solver.GSE_Correspondent.exit()
         return(None)
 
     def find_LE_solution_SEO1(self, **kwargs):
@@ -5027,7 +5318,7 @@ class ground_state_solver():
         self.LE_description["params"] = {"diag_alg" : diag_alg}
         self.LE_description["label"] = "at most one excitation in each spin subspace"
 
-        journal.enter(f"Solving on a single-excitation closed-shell basis using {hr_diag_alg_label}", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Solving on a single-excitation closed-shell basis using {hr_diag_alg_label}", 1)
 
         self.user_actions += f"find_LE_solution_SE [diag_alg = '{diag_alg}']\n"
 
@@ -5035,7 +5326,7 @@ class ground_state_solver():
 
         if diag_alg == "exp":
 
-            journal.write(f"Obtaining the SE basis.", 1)
+            ground_state_solver.GSE_Correspondent.write(f"Obtaining the SE basis.", 1)
 
             ref_state_a = (1,) * self.S_alpha
             ref_state_b = (1,) * self.S_beta
@@ -5074,19 +5365,19 @@ class ground_state_solver():
                             b_occ[l + self.S_beta] = 1
                             basis.append((ref_state_a, tuple(b_occ)))
 
-            journal.write(f"SE basis of length {len(basis)} obtained.")
+            ground_state_solver.GSE_Correspondent.write(f"SE basis of length {len(basis)} obtained.")
 
             H = np.zeros((len(basis), len(basis)))
             msg = f"Explicit Hamiltonian evaluation on SE basis"
 
-            sem_A = journal.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = len(basis) * (len(basis) + 1) / 2)
+            sem_A = ground_state_solver.GSE_Correspondent.enter(msg, 1, semaphored = True, label = 'H eval', tau_space = len(basis) * (len(basis) + 1) / 2)
 
             for a in range(len(basis)):
                 # Here the diagonal <Z_a|H|Z_a>
                 cur_H_overlap = self.get_H_overlap_on_occupancy(self.occ_tuple_to_list(basis[a]), self.occ_tuple_to_list(basis[a]))
                 assert cur_H_overlap.imag < 1e-08
                 H[a][a] = cur_H_overlap.real
-                journal.semaphor_progress(S_ID = sem_A)
+                ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
                 # Here the off-diagonal, using the fact that H is a Hermitian matrix
                 for b in range(a):
@@ -5095,9 +5386,9 @@ class ground_state_solver():
                     assert cur_H_overlap.imag < 1e-08
                     H[a][b] = cur_H_overlap.real
                     H[b][a] = H[a][b] # np.conjugate(H[a][b])
-                    journal.semaphor_progress(S_ID = sem_A)
+                    ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.exit()
 
             energy_levels, energy_states = np.linalg.eig(H)
             ground_state_index = np.argmin(energy_levels)
@@ -5105,12 +5396,12 @@ class ground_state_solver():
             ground_state_vector = energy_states[:,ground_state_index] # note that energy_states consist of column vectors, not row vectors
 
             if "full_CI_sol" in self.checklist:
-                journal.write(f"Ground state energy: {ground_state_energy:0.5f} (compare to full CI: {self.FCI_sol['E']:0.5f})", 1)
+                ground_state_solver.GSE_Correspondent.write(f"Ground state energy: {ground_state_energy:0.5f} (compare to full CI: {self.FCI_sol['E']:0.5f})", 1)
             else:
-                journal.write(f"Ground state energy: {ground_state_energy:0.5f}", 1)
+                ground_state_solver.GSE_Correspondent.write(f"Ground state energy: {ground_state_energy:0.5f}", 1)
 
             # Now, for the heatmap
-            journal.write(f"Obtaining the low-excitation prevalence matrix", 2)
+            ground_state_solver.GSE_Correspondent.write(f"Obtaining the low-excitation prevalence matrix", 2)
 
             res_sol = {(((), ()), ((), ())) : ground_state_vector[0]}
 
@@ -5154,23 +5445,25 @@ class ground_state_solver():
             self.LE_sol["sol"] = res_sol
 
         elif diag_alg == "SCF":
-            journal.enter("SCF on CISD basis", 3)
+            ground_state_solver.GSE_Correspondent.enter("SCF on CISD basis", 3)
 
             if self.HF_method == "RHF":
-                cisd_solver = self.mean_field.CISD(mo_coeff = self.MO_coefs["a"], mo_occ=self.mean_field.mo_occ[:self.N_MO]).run()
+                self.initialise_gto_Mole_object()
+                cisd_solver = self.mean_field.CISD(mo_coeff = self.MO_coefs["a"], mo_occ=self.mean_field.mo_occ[:self.N_MO]).run(verbose = 0)
             elif self.HF_method == "UHF":
+                self.initialise_gto_Mole_object()
                 mo_occ_alpha, mo_occ_beta = self.mean_field.mo_occ
-                cisd_solver = self.mean_field.CISD(mo_coeff = (self.MO_coefs["a"], self.MO_coefs["b"]), mo_occ=(mo_occ_alpha[:self.N_MO], mo_occ_beta[:self.N_MO])).run()
+                cisd_solver = self.mean_field.CISD(mo_coeff = (self.MO_coefs["a"], self.MO_coefs["b"]), mo_occ=(mo_occ_alpha[:self.N_MO], mo_occ_beta[:self.N_MO])).run(verbose = 0)
 
             if not cisd_solver.converged:
-                journal.error("SCF solver failed to converge. Aborting!")
+                ground_state_solver.GSE_Correspondent.error("SCF solver failed to converge. Aborting!")
 
-            journal.write(f"Obtained CISD solution (basis length = {len(cisd_solver.ci)})")
+            ground_state_solver.GSE_Correspondent.write(f"Obtained CISD solution (basis length = {len(cisd_solver.ci)})")
 
             if "full_CI_sol" in self.checklist:
-                journal.write(f"Ground state energy: {cisd_solver.e_tot:0.5f} (compare to full CI: {self.FCI_sol['E']:0.5f})", 1)
+                ground_state_solver.GSE_Correspondent.write(f"Ground state energy: {cisd_solver.e_tot:0.5f} (compare to full CI: {self.FCI_sol['E']:0.5f})", 1)
             else:
-                journal.write(f"Ground state energy: {cisd_solver.e_tot:0.5f}", 1)
+                ground_state_solver.GSE_Correspondent.write(f"Ground state energy: {cisd_solver.e_tot:0.5f}", 1)
 
 
             if self.HF_method == "UHF":
@@ -5183,13 +5476,13 @@ class ground_state_solver():
                 c1_a, c1_b = c1
                 c2_aa, c2_ab, c2_bb = c2
 
-                journal.write("Excitation-based Slater determinant sub-bases have lengths:")
-                journal.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
-                journal.write(f"  For one excitation: {c1_a.shape} on alpha, {c1_b.shape} on beta")
-                journal.write(f"  For two excitations: {c2_aa.shape} on alpha-alpha, {c2_bb.shape} on beta-beta, {c2_ab.shape} on mixed-spin excitations")
+                ground_state_solver.GSE_Correspondent.write("Excitation-based Slater determinant sub-bases have lengths:")
+                ground_state_solver.GSE_Correspondent.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
+                ground_state_solver.GSE_Correspondent.write(f"  For one excitation: {c1_a.shape} on alpha, {c1_b.shape} on beta")
+                ground_state_solver.GSE_Correspondent.write(f"  For two excitations: {c2_aa.shape} on alpha-alpha, {c2_bb.shape} on beta-beta, {c2_ab.shape} on mixed-spin excitations")
 
                 # Now, for the heatmap
-                journal.write(f"Obtaining the low-excitation prevalence matrix", 2)
+                ground_state_solver.GSE_Correspondent.write(f"Obtaining the low-excitation prevalence matrix", 2)
 
 
                 # We do not need to project onto the (no same-spin double excitation) basis,
@@ -5210,34 +5503,65 @@ class ground_state_solver():
                             for l in range(self.S_beta):
                                 res_sol[ (((j,), (i,)), ((l,), (k,))) ] = c2_ab[j][l][i][k]
 
+                raise Exception("Please implement storing the same-spin double excitation components of LE for the purpose of post-sampling hybridisation") # TODO
+
             elif self.HF_method == "RHF":
                 fci_coefs = ci.cisd.to_fcivec(cisd_solver.ci, self.N_MO, (self.S_alpha, self.S_beta))
                 #fci_coefs = ci.cisd.to_fcivec(cisd_solver.ci, cisd_solver.norb, cisd_solver.nelec)
                 #fci_coefs = cc.cc2ci.fci_coefs(cisd_solver)
                 # fci_coefs is the same kind of object as the output of a full FCI calculation
 
-                res_sol = {}
+                res_sol = OBCV()
 
-                journal.write("Regularising solution as a dict of tuples", 3)
+                ground_state_solver.GSE_Correspondent.write("Regularising solution as a dict of tuples", 3)
                 # We omit entries which are not singlet or doublet excitations, since they are by definition zero in the CISD sol
                 HF_occ = "1" * self.S_alpha
-                res_sol[(((), ()), ((), ()))] = float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, HF_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, HF_occ)])
+                res_sol.add(
+                    OBV((((), ()), ((), ())), rep = 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)),
+                    float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, HF_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, HF_occ)])
+                    )
 
-                # singlets
+                # ----------- singlets
                 for i in range(self.S_alpha):
                     for j in range(self.N_MO - self.S_alpha):
                         promoted_occ = self.occ_list_to_occ_string([1] * i + [0] + [1] * (self.S_alpha - 1 - i) + [0] * j + [1])
-                        res_sol[(((i,), (j,)), ((), ()))] = float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, promoted_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, HF_occ)])
-                        res_sol[(((), ()), ((i,), (j,)))] = float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, HF_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, promoted_occ)])
+                        res_sol.add(
+                            OBV((((i,), (j,)), ((), ())), rep = 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)),
+                            float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, promoted_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, HF_occ)])
+                            )
+                        res_sol.add(
+                            OBV((((), ()), ((i,), (j,))), rep = 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)),
+                            float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, HF_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, promoted_occ)])
+                            )
 
-                # doublets
+                # ----------- doublets
+                # mixed spin
                 for i in range(self.S_alpha):
                     for j in range(self.N_MO - self.S_alpha):
                         for k in range(self.S_beta):
                             for l in range(self.N_MO - self.S_beta):
                                 alpha_occ = self.occ_list_to_occ_string([1] * i + [0] + [1] * (self.S_alpha - 1 - i) + [0] * j + [1])
                                 beta_occ = self.occ_list_to_occ_string([1] * k + [0] + [1] * (self.S_alpha - 1 - k) + [0] * l + [1])
-                                res_sol[(((i,), (j,)), ((k,), (l,)))] = float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, alpha_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, beta_occ)])
+                                res_sol.add(
+                                    OBV((((i,), (j,)), ((k,), (l,))), rep = 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)),
+                                    float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, alpha_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, beta_occ)])
+                                    )
+
+                # same spin
+                for i in range(self.S_alpha):
+                    for j in range(self.N_MO - self.S_alpha):
+                        for k in range(i + 1, self.S_alpha):
+                            for l in range(j + 1, self.N_MO - self.S_alpha):
+                                promoted_occ = self.occ_list_to_occ_string([1] * i + [0] + [1] * (k - i - 1) + [0] + [1] * (self.S_alpha - 1 - k) + [0] * j + [1] + [0] * (l - j - 1) + [1])
+                                res_sol.add(
+                                    OBV((((i, k), (j, l)), ((), ())), rep = 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)),
+                                    float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, promoted_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, HF_occ)])
+                                    )
+                                res_sol.add(
+                                    OBV((((), ()), ((i, k), (j, l))), rep = 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)),
+                                    float(fci_coefs[fci.cistring.str2addr(self.N_MO, self.S_alpha, HF_occ), fci.cistring.str2addr(self.N_MO, self.S_beta, promoted_occ)])
+                                    )
+
 
                 """for a in range(fci_coefs.shape[0]):
                     for b in range(fci_coefs.shape[1]):
@@ -5291,13 +5615,13 @@ class ground_state_solver():
                         idx_a += 1"""
 
 
-                """journal.write("Excitation-based Slater determinant sub-bases have lengths:")
-                journal.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
-                journal.write(f"  For one excitation: {c1.shape} spin-adapted configurations of the form | i -> j > = 1/sqrt(2) . (a_i,alpha\\hc a_j,alpha + a_i,beta\\hc a_j,beta) | HF >")
-                journal.write(f"  For two excitations: {c2.shape} singlet-coupled combinations of the form | ij -> kl > 1/2 . (a_k,alpha\\hc a_l,beta\\hc - a_l,alpha\\hc a_k,beta\\hc) . (a_i,alpha a_j,beta - a_j,alpha a_i,beta) | HF >")
+                """ground_state_solver.GSE_Correspondent.write("Excitation-based Slater determinant sub-bases have lengths:")
+                ground_state_solver.GSE_Correspondent.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
+                ground_state_solver.GSE_Correspondent.write(f"  For one excitation: {c1.shape} spin-adapted configurations of the form | i -> j > = 1/sqrt(2) . (a_i,alpha\\hc a_j,alpha + a_i,beta\\hc a_j,beta) | HF >")
+                ground_state_solver.GSE_Correspondent.write(f"  For two excitations: {c2.shape} singlet-coupled combinations of the form | ij -> kl > 1/2 . (a_k,alpha\\hc a_l,beta\\hc - a_l,alpha\\hc a_k,beta\\hc) . (a_i,alpha a_j,beta - a_j,alpha a_i,beta) | HF >")
 
                 # Now, for the heatmap
-                journal.write(f"Obtaining the low-excitation prevalence matrix", 2)
+                ground_state_solver.GSE_Correspondent.write(f"Obtaining the low-excitation prevalence matrix", 2)
 
 
                 # We do not need to project onto the (no same-spin double excitation) basis,
@@ -5325,17 +5649,10 @@ class ground_state_solver():
             self.LE_sol["E"] = cisd_solver.e_tot
             self.LE_sol["sol"] = res_sol
 
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.exit()
 
-        # Derived properties
-        if "skip_properties" in kwargs:
-            if kwargs["skip_properties"] == False:
-                self.derive_LE_property_reduction_matrix()
-        else:
-            self.derive_LE_property_reduction_matrix()
-
-        journal.write(f"Success!", 1)
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Success!", 1)
+        ground_state_solver.GSE_Correspondent.exit()
         return(None)
 
 
@@ -5347,21 +5664,23 @@ class ground_state_solver():
         self.LE_description["params"] = {}
         self.LE_description["label"] = "at most one excitation in each spin subspace"
 
-        journal.enter(f"Solving on a mixed-spin double-excitation basis using SCF", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Solving on a mixed-spin double-excitation basis using SCF", 1)
 
         self.user_actions += f"find_LE_solution_MSDE [def_var = {def_var}]\n"
 
+        self.initialise_gto_Mole_object()
+
         # Finding the LE solution
-        journal.enter("SCF on CISD basis", 3)
+        ground_state_solver.GSE_Correspondent.enter("SCF on CISD basis", 3)
         cisd_solver = self.mean_field.CISD().run()
         if not cisd_solver.converged:
-            journal.error("SCF solver failed to converge. Aborting!")
-        journal.write(f"Obtained CISD solution (basis length = {len(cisd_solver.ci)})")
+            ground_state_solver.GSE_Correspondent.error("SCF solver failed to converge. Aborting!")
+        ground_state_solver.GSE_Correspondent.write(f"Obtained CISD solution (basis length = {len(cisd_solver.ci)})")
 
         if "full_CI_sol" in self.checklist:
-            journal.write(f"Ground state energy: {cisd_solver.e_tot:0.5f} (compare to full CI: {self.FCI_sol['E']:0.5f})", 1)
+            ground_state_solver.GSE_Correspondent.write(f"Ground state energy: {cisd_solver.e_tot:0.5f} (compare to full CI: {self.FCI_sol['E']:0.5f})", 1)
         else:
-            journal.write(f"Ground state energy: {cisd_solver.e_tot:0.5f}", 1)
+            ground_state_solver.GSE_Correspondent.write(f"Ground state energy: {cisd_solver.e_tot:0.5f}", 1)
 
         # We characterise the coef array by excitations
         c0, c1, c2 = cisd_solver.cisdvec_to_amplitudes(cisd_solver.ci)
@@ -5372,13 +5691,13 @@ class ground_state_solver():
             c1_a, c1_b = c1
             c2_aa, c2_ab, c2_bb = c2
 
-            journal.write("Excitation-based Slater determinant sub-bases have lengths:")
-            journal.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
-            journal.write(f"  For one excitation: {c1_a.shape} on alpha, {c1_b.shape} on beta")
-            journal.write(f"  For two excitations: {c2_aa.shape} on alpha-alpha, {c2_bb.shape} on beta-beta, {c2_ab.shape} on mixed-spin excitations")
+            ground_state_solver.GSE_Correspondent.write("Excitation-based Slater determinant sub-bases have lengths:")
+            ground_state_solver.GSE_Correspondent.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
+            ground_state_solver.GSE_Correspondent.write(f"  For one excitation: {c1_a.shape} on alpha, {c1_b.shape} on beta")
+            ground_state_solver.GSE_Correspondent.write(f"  For two excitations: {c2_aa.shape} on alpha-alpha, {c2_bb.shape} on beta-beta, {c2_ab.shape} on mixed-spin excitations")
 
             # Now, for the heatmap
-            journal.write(f"Obtaining the low-excitation prevalence matrix", 2)
+            ground_state_solver.GSE_Correspondent.write(f"Obtaining the low-excitation prevalence matrix", 2)
 
 
             # We do not need to project onto the (no same-spin double excitation) basis,
@@ -5400,13 +5719,13 @@ class ground_state_solver():
                             res_sol[ (((j,), (i,)), ((l,), (k,))) ] = c2_ab[j][l][i][k]
 
         elif self.HF_method == "RHF":
-            journal.write("Excitation-based Slater determinant sub-bases have lengths:")
-            journal.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
-            journal.write(f"  For one excitation: {c1.shape} spin-adapted configurations of the form | i -> j > = 1/sqrt(2) . (a_i,alpha\\hc a_j,alpha + a_i,beta\\hc a_j,beta) | HF >")
-            journal.write(f"  For two excitations: {c2.shape} singlet-coupled combinations of the form | ij -> kl > 1/2 . (a_k,alpha\\hc a_l,beta\\hc - a_l,alpha\\hc a_k,beta\\hc) . (a_i,alpha a_j,beta - a_j,alpha a_i,beta) | HF >")
+            ground_state_solver.GSE_Correspondent.write("Excitation-based Slater determinant sub-bases have lengths:")
+            ground_state_solver.GSE_Correspondent.write(f"  For zero excitation: one state only (overlap {c0:0.5f})")
+            ground_state_solver.GSE_Correspondent.write(f"  For one excitation: {c1.shape} spin-adapted configurations of the form | i -> j > = 1/sqrt(2) . (a_i,alpha\\hc a_j,alpha + a_i,beta\\hc a_j,beta) | HF >")
+            ground_state_solver.GSE_Correspondent.write(f"  For two excitations: {c2.shape} singlet-coupled combinations of the form | ij -> kl > 1/2 . (a_k,alpha\\hc a_l,beta\\hc - a_l,alpha\\hc a_k,beta\\hc) . (a_i,alpha a_j,beta - a_j,alpha a_i,beta) | HF >")
 
             # Now, for the heatmap
-            journal.write(f"Obtaining the low-excitation prevalence matrix", 2)
+            ground_state_solver.GSE_Correspondent.write(f"Obtaining the low-excitation prevalence matrix", 2)
 
 
             # We do not need to project onto the (no same-spin double excitation) basis,
@@ -5428,20 +5747,13 @@ class ground_state_solver():
                             # | ij -> kl >
                             res_sol[ (((i,), (k,)), ((j,), (l,))) ] = c2[i][j][k][l]
 
-        # Derived properties
-        if "skip_properties" in kwargs:
-            if kwargs["skip_properties"] == False:
-                self.derive_LE_property_reduction_matrix()
-        else:
-            self.derive_LE_property_reduction_matrix()
-
         # Mark as solved
         self.check_off("LE_sol")
 
         self.LE_sol["E"] = cisd_solver.e_tot
         self.LE_sol["sol"] = res_sol
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
 
     # Derived properties calculation
@@ -5451,29 +5763,29 @@ class ground_state_solver():
 
         assert "sol" in self.LE_sol
 
-        journal.enter("Deriving the reduction matrix for the LE solution")
+        ground_state_solver.GSE_Correspondent.enter("Deriving the reduction matrix for the LE solution")
 
-        journal.write("Calculating the norm of the solution on singlets and mixed-spin doublets")
+        ground_state_solver.GSE_Correspondent.write("Calculating the norm of the solution on singlets and mixed-spin doublets")
 
         LE_norm = 0.0
         LE_reduced_norm = 0.0 # sans phi_0
         LE_CS_norm = 0.0
 
         # no excitation
-        LE_norm += self.LE_sol["sol"][(((), ()), ((), ()))] * self.LE_sol["sol"][(((), ()), ((), ()))]
-        LE_CS_norm += self.LE_sol["sol"][(((), ()), ((), ()))] * self.LE_sol["sol"][(((), ()), ((), ()))]
+        LE_norm += self.LE_sol["sol"].c((((), ()), ((), ())), 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)) * self.LE_sol["sol"].c((((), ()), ((), ())), 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta))
+        LE_CS_norm += self.LE_sol["sol"].c((((), ()), ((), ())), 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta)) * self.LE_sol["sol"].c((((), ()), ((), ())), 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta))
 
         # singlets
         if (1, 0) in self.LE_description["scope"]:
             for a in range(self.N_MO - self.S_alpha):
                 for b in range(self.S_alpha):
-                    cur_z = self.LE_sol["sol"][ (((b,), (a,)), ((), ())) ]
+                    cur_z = self.LE_sol["sol"].c( (((b,), (a,)), ((), ())) , 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta))
                     LE_norm += cur_z * cur_z
                     LE_reduced_norm += cur_z * cur_z
         if (0, 1) in self.LE_description["scope"]:
             for a in range(self.N_MO - self.S_beta):
                 for b in range(self.S_beta):
-                    cur_z = self.LE_sol["sol"][ (((), ()), ((b,), (a,))) ]
+                    cur_z = self.LE_sol["sol"].c( (((), ()), ((b,), (a,))) , 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta))
                     LE_norm += cur_z * cur_z
                     LE_reduced_norm += cur_z * cur_z
 
@@ -5483,23 +5795,23 @@ class ground_state_solver():
                 for j in range(self.S_alpha):
                     for k in range(self.N_MO - self.S_beta):
                         for l in range(self.S_beta):
-                            cur_z = self.LE_sol["sol"][ (((j,), (i,)), ((l,), (k,))) ]
+                            cur_z = self.LE_sol["sol"].c( (((j,), (i,)), ((l,), (k,))) , 'exc', M = self.N_MO, S = (self.S_alpha, self.S_beta))
                             LE_norm += cur_z * cur_z
                             LE_reduced_norm += cur_z * cur_z
                             if i == k and j == l:
                                 LE_CS_norm += cur_z * cur_z
 
-        journal.write(f"Low excitation solution norm squared:")
-        journal.write(f"  -for all singlet and mixed-doublet excitations: <LE | LE> = {LE_norm:0.5f}")
-        journal.write(f"  -for all singlet and mixed-doublet excitations, ignoring the HF state: <LE | LE> = {LE_reduced_norm:0.5f}")
-        journal.write(f"  -for closed-shell mixed-doublet excitations: <LE | LE> = {LE_CS_norm:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"Low excitation solution norm squared:")
+        ground_state_solver.GSE_Correspondent.write(f"  -for all singlet and mixed-doublet excitations: <LE | LE> = {LE_norm:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"  -for all singlet and mixed-doublet excitations, ignoring the HF state: <LE | LE> = {LE_reduced_norm:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"  -for closed-shell mixed-doublet excitations: <LE | LE> = {LE_CS_norm:0.5f}")
 
 
         spin_idx_dict = {"a" : 0, "b" : 1}
         spat_to_spin_idx = lambda sigma, i : spin_idx_dict[sigma] * self.N_MO + i
 
         """
-        journal.enter("Calculating reduction matrix", 1, True, tau_space = np.linspace(0, 4 * self.N_MO * self.N_MO, 1000 + 1))
+        ground_state_solver.GSE_Correspondent.enter("Calculating reduction matrix", 1, True, tau_space = np.linspace(0, 4 * self.N_MO * self.N_MO, 1000 + 1))
 
         self.LE_sol["red"] = np.zeros((2 * self.N_MO, 2 * self.N_MO))
 
@@ -5508,7 +5820,7 @@ class ground_state_solver():
             for left_i in range(self.N_MO):
                 for right_sigma in ["a", "b"]:
                     for right_i in range(self.N_MO):
-                        journal.update_semaphor_event(2 * self.N_MO * spat_to_spin_idx(left_sigma, left_i) + spat_to_spin_idx(right_sigma, right_i))
+                        ground_state_solver.GSE_Correspondent.update_semaphor_event(2 * self.N_MO * spat_to_spin_idx(left_sigma, left_i) + spat_to_spin_idx(right_sigma, right_i))
 
                         for left_prom, left_z in self.LE_sol["sol"].items():
                             left_prom_a, left_prom_b = left_prom
@@ -5572,16 +5884,16 @@ class ground_state_solver():
                                 if np.all(left_a_occ == right_a_occ) and np.all(left_b_occ == right_b_occ):
                                     self.LE_sol["red"][spat_to_spin_idx(left_sigma, left_i)][spat_to_spin_idx(right_sigma, right_i)] += left_z * right_z / LE_norm
 
-        journal.exit("Calculation")
+        ground_state_solver.GSE_Correspondent.exit("Calculation")
 
-        journal.enter("Calculating closed-shell reduction matrix", 1, True, tau_space = np.linspace(0, self.N_MO * self.N_MO, 1000 + 1))
+        ground_state_solver.GSE_Correspondent.enter("Calculating closed-shell reduction matrix", 1, True, tau_space = np.linspace(0, self.N_MO * self.N_MO, 1000 + 1))
 
         self.LE_sol["CSRM"] = np.zeros((self.N_MO, self.N_MO))
         # here, [i][j] corresponds to a simultaneous transition j -> i on both spin subspaces
 
         for left_i in range(self.N_MO):
             for right_i in range(self.N_MO):
-                journal.update_semaphor_event(self.N_MO * left_i + right_i)
+                ground_state_solver.GSE_Correspondent.update_semaphor_event(self.N_MO * left_i + right_i)
 
                 for left_prom, left_z in self.LE_sol["sol"].items():
                     left_prom_a, left_prom_b = left_prom
@@ -5641,9 +5953,9 @@ class ground_state_solver():
                         if np.all(left_a_occ == right_a_occ) and np.all(left_b_occ == right_b_occ):
                             self.LE_sol["CSRM"][left_i][right_i] += left_z * right_z / LE_CS_norm
 
-        journal.exit("Calculation")
+        ground_state_solver.GSE_Correspondent.exit("Calculation")
 
-        journal.enter("Calculating transition prevalence matrix", 1, True, tau_space = np.linspace(0, (self.N_MO - self.S_alpha) * self.S_alpha + (self.N_MO - self.S_beta) * self.S_beta, 1000 + 1))
+        ground_state_solver.GSE_Correspondent.enter("Calculating transition prevalence matrix", 1, True, tau_space = np.linspace(0, (self.N_MO - self.S_alpha) * self.S_alpha + (self.N_MO - self.S_beta) * self.S_beta, 1000 + 1))
 
 
         self.LE_sol["TPM"] = np.zeros((2 * self.N_MO, self.N_MO)) # [spin * M + i, j]
@@ -5651,7 +5963,7 @@ class ground_state_solver():
         # spin a
         for prom_i in range(self.S_alpha):
             for prom_j in range(self.N_MO - self.S_alpha):
-                journal.update_semaphor_event((self.N_MO - self.S_alpha) * prom_i + prom_j)
+                ground_state_solver.GSE_Correspondent.update_semaphor_event((self.N_MO - self.S_alpha) * prom_i + prom_j)
                 # We need to select all coefs from sol which are characterised by i -> j on spin sigma
                 for state_prom, state_z in self.LE_sol["sol"].items():
                     state_prom_a, state_prom_b = state_prom
@@ -5661,7 +5973,7 @@ class ground_state_solver():
         # spin b
         for prom_i in range(self.S_beta):
             for prom_j in range(self.N_MO - self.S_beta):
-                journal.update_semaphor_event((self.N_MO - self.S_alpha) * self.S_alpha + (self.N_MO - self.S_beta) * prom_i + prom_j)
+                ground_state_solver.GSE_Correspondent.update_semaphor_event((self.N_MO - self.S_alpha) * self.S_alpha + (self.N_MO - self.S_beta) * prom_i + prom_j)
                 # We need to select all coefs from sol which are characterised by i -> j on spin sigma
                 for state_prom, state_z in self.LE_sol["sol"].items():
                     state_prom_a, state_prom_b = state_prom
@@ -5671,10 +5983,10 @@ class ground_state_solver():
 
 
 
-        journal.exit("Calculation")
+        ground_state_solver.GSE_Correspondent.exit("Calculation")
 
 
-        journal.enter("Calculating spin-reduced reduction matrix", 1, True, tau_space = np.linspace(0, 2 * self.N_MO * self.N_MO, 1000 + 1))
+        ground_state_solver.GSE_Correspondent.enter("Calculating spin-reduced reduction matrix", 1, True, tau_space = np.linspace(0, 2 * self.N_MO * self.N_MO, 1000 + 1))
 
         self.LE_sol["SRRM"] = np.zeros((2 * self.N_MO, self.N_MO))
 
@@ -5682,7 +5994,7 @@ class ground_state_solver():
         for prom_sigma in ["a", "b"]:
             for prom_i in range(self.N_MO):
                 for prom_j in range(self.N_MO):
-                    journal.update_semaphor_event(self.N_MO * spat_to_spin_idx(prom_sigma, prom_i) + prom_j)
+                    ground_state_solver.GSE_Correspondent.update_semaphor_event(self.N_MO * spat_to_spin_idx(prom_sigma, prom_i) + prom_j)
 
                     for left_prom, left_z in self.LE_sol["sol"].items():
                         left_prom_a, left_prom_b = left_prom
@@ -5751,10 +6063,10 @@ class ground_state_solver():
                                 if np.all(left_b_occ == right_b_occ):
                                     self.LE_sol["SRRM"][spat_to_spin_idx(prom_sigma, prom_i)][prom_j] += np.abs(left_z * right_z / LE_norm)
 
-        journal.exit("Calculation")
+        ground_state_solver.GSE_Correspondent.exit("Calculation")
 
 
-        journal.enter("Calculating simultanous occupancy proportion matrix", 1, True, tau_space = np.linspace(0, 4 * self.N_MO * self.N_MO, 1000 + 1))
+        ground_state_solver.GSE_Correspondent.enter("Calculating simultanous occupancy proportion matrix", 1, True, tau_space = np.linspace(0, 4 * self.N_MO * self.N_MO, 1000 + 1))
 
         self.LE_sol["SOPM"] = np.zeros((2 * self.N_MO, 2 * self.N_MO))
 
@@ -5762,7 +6074,7 @@ class ground_state_solver():
             for i in range(self.N_MO):
                 for j_sigma in ["a", "b"]:
                     for j in range(self.N_MO):
-                        journal.update_semaphor_event(2 * self.N_MO * spat_to_spin_idx(i_sigma, i) + spat_to_spin_idx(j_sigma, j))
+                        ground_state_solver.GSE_Correspondent.update_semaphor_event(2 * self.N_MO * spat_to_spin_idx(i_sigma, i) + spat_to_spin_idx(j_sigma, j))
                         for cur_prom, cur_z in self.LE_sol["sol"].items():
                             cur_prom_a, cur_prom_b = cur_prom
                             cur_a_from, cur_a_to = cur_prom_a
@@ -5791,9 +6103,9 @@ class ground_state_solver():
 
 
 
-        journal.exit("Calculation")"""
+        ground_state_solver.GSE_Correspondent.exit("Calculation")"""
 
-        sem_A = journal.enter("Calculating reduced simultanous occupancy proportion matrix", 1, semaphored = True, label = 'RSOPM', tau_space = 4 * self.N_MO * self.N_MO)
+        sem_A = ground_state_solver.GSE_Correspondent.enter("Calculating reduced simultanous occupancy proportion matrix", 1, semaphored = True, label = 'RSOPM', tau_space = 4 * self.N_MO * self.N_MO)
 
         self.LE_sol["RSOPM"] = np.zeros((2 * self.N_MO, 2 * self.N_MO))
 
@@ -5801,22 +6113,14 @@ class ground_state_solver():
             for i in range(self.N_MO):
                 for j_sigma in ["a", "b"]:
                     for j in range(self.N_MO):
-                        for cur_prom, cur_z in self.LE_sol["sol"].items():
-                            if cur_prom == (((), ()), ((), ())):
+                        for cur_occ, cur_z in self.LE_sol["sol"].v.items():
+                            cur_a_occ, cur_b_occ = cur_occ
+
+                            # We only consider mixed-spin double excitations
+                            if sum(cur_a_occ[:self.S_alpha]) != self.S_alpha - 1:
                                 continue
-                            cur_prom_a, cur_prom_b = cur_prom
-                            cur_a_from, cur_a_to = cur_prom_a
-                            cur_b_from, cur_b_to = cur_prom_b
-                            cur_a_occ = [1] * self.S_alpha + [0] * (self.N_MO - self.S_alpha)
-                            cur_b_occ = [1] * self.S_beta + [0] * (self.N_MO - self.S_beta)
-                            for cur_a_from_i in cur_a_from:
-                                cur_a_occ[cur_a_from_i] = 0
-                            for cur_a_to_i in cur_a_to:
-                                cur_a_occ[self.S_alpha + cur_a_to_i] = 1
-                            for cur_b_from_i in cur_b_from:
-                                cur_b_occ[cur_b_from_i] = 0
-                            for cur_b_to_i in cur_b_to:
-                                cur_b_occ[self.S_beta + cur_b_to_i] = 1
+                            if sum(cur_b_occ[:self.S_beta]) != self.S_beta - 1:
+                                continue
 
                             if i_sigma == "a" and cur_a_occ[i] == 0:
                                 continue
@@ -5828,11 +6132,11 @@ class ground_state_solver():
                                 continue
 
                             self.LE_sol["RSOPM"][spat_to_spin_idx(i_sigma, i)][spat_to_spin_idx(j_sigma, j)] += cur_z * cur_z / LE_reduced_norm
-                        journal.semaphor_progress(S_ID = sem_A)
+                        ground_state_solver.GSE_Correspondent.semaphor_progress(S_ID = sem_A)
 
 
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
 
         # Now we calculate the reduced null-coherent state (RNCS)
@@ -5841,11 +6145,11 @@ class ground_state_solver():
 
 
 
-        journal.enter("Calculating the reduced null-coherent state")
+        ground_state_solver.GSE_Correspondent.enter("Calculating the reduced null-coherent state")
 
         # Firstly, we renormalise RSOPM to satisfy the constraint
         RSOPM_tr = np.trace(self.LE_sol["RSOPM"])
-        journal.write(f"Trace of RSOPM = {RSOPM_tr}; expected value is S = {self.S_alpha + self.S_beta}; renormalising")
+        ground_state_solver.GSE_Correspondent.write(f"Trace of RSOPM = {RSOPM_tr}; expected value is S = {self.S_alpha + self.S_beta}; renormalising")
         RSOPM_renorm = self.LE_sol["RSOPM"] * (self.S_alpha + self.S_beta) / RSOPM_tr
 
         def cur_scale(c_y):
@@ -5856,7 +6160,7 @@ class ground_state_solver():
         for i in range(2 * self.N_MO):
             y_0[i] = np.log(RSOPM_renorm[i][i])
         y_0_norm_sq = cur_scale(y_0)
-        journal.write(f"Norm squared of initial guess is {y_0_norm_sq}. Renormalising")
+        ground_state_solver.GSE_Correspondent.write(f"Norm squared of initial guess is {y_0_norm_sq}. Renormalising")
 
         # z^2 = e^y
         # {z|z} = e_S(z^2) = e_S(e^y)
@@ -5869,22 +6173,22 @@ class ground_state_solver():
 
         y_0 -= np.log(y_0_norm_sq) / (self.S_alpha + self.S_beta)
         y_0_norm_sq = cur_scale(y_0)
-        journal.write(f"Norm squared of initial guess was renormalised to {y_0_norm_sq}.")
+        ground_state_solver.GSE_Correspondent.write(f"Norm squared of initial guess was renormalised to {y_0_norm_sq}.")
 
         # --------------- Gradient descent to find the solution -----------------
         # Parameters
         eta = 0.1
         max_err = 1e-4
-        journal.write("Parameters for the gradient descent:")
-        journal.write(f"  -eta (step size) = {eta}")
-        journal.write(f"  -epsilon (max allowed error) = {max_err}")
+        ground_state_solver.GSE_Correspondent.write("Parameters for the gradient descent:")
+        ground_state_solver.GSE_Correspondent.write(f"  -eta (step size) = {eta}")
+        ground_state_solver.GSE_Correspondent.write(f"  -epsilon (max allowed error) = {max_err}")
 
         cur_y = np.array(y_0)
 
         # Now, we converge the solution
         #cur_err = 10 * max_err # a bogus val to enter the while loop
         # Cannot track max step because that converges to counteract the renorm step!
-        #journal.enter("Calculating z_i to match reduced mode occupancies", 1, True, tau_space = np.linspace(0, 1, 1000 + 1))
+        #ground_state_solver.GSE_Correspondent.enter("Calculating z_i to match reduced mode occupancies", 1, True, tau_space = np.linspace(0, 1, 1000 + 1))
 
         # We calculate initial error
         y_step = np.zeros(2 * self.N_MO)
@@ -5896,7 +6200,7 @@ class ground_state_solver():
         init_err = np.max(np.abs(y_step))
         cur_err = init_err
 
-        sem_A = journal.enter("Calculating z_i to match reduced mode occupancies", 1, semaphored = True, label = 'RNCS', tau_space = np.log(np.sqrt(init_err / max_err)))
+        sem_A = ground_state_solver.GSE_Correspondent.enter("Calculating z_i to match reduced mode occupancies", 1, semaphored = True, label = 'RNCS', tau_space = np.log(np.sqrt(init_err / max_err)))
 
 
         init_err = None
@@ -5912,14 +6216,14 @@ class ground_state_solver():
             if init_err is None:
                 init_err = cur_err
             else:
-                #journal.update_semaphor_event((init_err - cur_err) / (init_err - max_err))
-                #journal.update_semaphor_event(np.exp(-(init_err - cur_err) / (init_err - max_err)))
-                journal.semaphor_update(np.log(np.sqrt(init_err / cur_err)), S_ID = sem_A)
+                #ground_state_solver.GSE_Correspondent.update_semaphor_event((init_err - cur_err) / (init_err - max_err))
+                #ground_state_solver.GSE_Correspondent.update_semaphor_event(np.exp(-(init_err - cur_err) / (init_err - max_err)))
+                ground_state_solver.GSE_Correspondent.semaphor_update(np.log(np.sqrt(init_err / cur_err)), S_ID = sem_A)
 
             # We project y onto the norm = 1 surface
             cur_y -= np.log(cur_scale(cur_y)) / (self.S_alpha + self.S_beta)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         # Now we convert back to the null-CS
         z_null_sq = np.exp(cur_y)
@@ -5927,7 +6231,7 @@ class ground_state_solver():
         # The diagnostic
         A_i_actual = np.zeros(2 * self.N_MO)
         final_norm_sq = esp(z_null_sq, self.S_alpha + self.S_beta)
-        journal.write(f"Final norm squared = {final_norm_sq}")
+        ground_state_solver.GSE_Correspondent.write(f"Final norm squared = {final_norm_sq}")
         for i in range(2 * self.N_MO):
             A_i_actual[i] = z_null_sq[i] * esp(z_null_sq, self.S_alpha + self.S_beta - 1, omit = [i]) / final_norm_sq
 
@@ -5948,19 +6252,119 @@ class ground_state_solver():
                 ])
             diagnostic_row_names.append(f"{i + 1 - self.N_MO}(b)")
 
-        journal.print_table(
+        ground_state_solver.GSE_Correspondent.print_table(
             table_name = "<S_i> diagnostic>",
             column_names = ["< LE | S_i | LE >", "< Z | S_i | Z >", "Err %"],
             row_names = diagnostic_row_names,
             list_of_rows = diagnostic_table
             )
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
+
+        ground_state_solver.GSE_Correspondent.exit()
+
+    def prepare_H_OBCV(self, compvec):
+        # Calculates H | LE > and stores it as a composite vector.
+        # Note that this is equivalent to (< LE | H)\hc, since H is Hermitian.
+
+        ground_state_solver.GSE_Correspondent.enter("Calculating Hamiltonian action on composite vector", semaphored = True, label = 'H_LE', tau_space = 1 + self.N_MO ** 2 + (self.N_MO * (self.N_MO - 1) // 2) ** 2 + self.N_MO ** 4)
+
+        res = OBCV(compvec) * self.E_nuclear
+
+        ground_state_solver.GSE_Correspondent.semaphor_progress()
+
+        # one-electron exchange terms
+
+        for p in range(self.N_MO):
+            for q in range(self.N_MO):
+                # < OBV | c_p,a/b a_q,a/b | z >
+                # We first calculate
+                #   | OBV' > = c_q,a/b a_p,a/b | OBV >
+
+                # alpha
+                alt_occ_a = OBCV(compvec, c = ((p,), ()), a = ((q,), ()))
+                res.add_OBCV(alt_occ_a, self.mode_exchange_energy([p], [q], "a"))
+                # beta
+                alt_occ_b = OBCV(compvec, c = ((), (p,)), a = ((), (q,)))
+                res.add_OBCV(alt_occ_b, self.mode_exchange_energy([p], [q], "b"))
+
+                ground_state_solver.GSE_Correspondent.semaphor_progress()
+
+        # two-electron exchange terms
+
+        # equal spin
+        c_pairs = functions.subset_indices(np.arange(self.N_MO), 2)
+        a_pairs = functions.subset_indices(np.arange(self.N_MO), 2)
+        for c_pair in c_pairs:
+            for a_pair in a_pairs:
+
+                i = c_pair[0]
+                j = c_pair[1]
+                k = a_pair[0]
+                l = a_pair[1]
+
+                # We calculate c_j c_i a_k a_l | LE >
+
+                prefactor_same_spin_alpha = 1.0 * (self.mode_exchange_energy([i, j], [k, l], "a") - self.mode_exchange_energy([i, j], [l, k], "a"))
+                prefactor_same_spin_beta = 1.0 * (self.mode_exchange_energy([i, j], [k, l], "b") - self.mode_exchange_energy([i, j], [l, k], "b"))
+
+                # alpha alpha
+                alt_occ_a = OBCV(compvec, c = ((j, i), ()), a = ((k, l), ()))
+                res.add_OBCV(alt_occ_a, prefactor_same_spin_alpha)
+                # beta beta
+                alt_occ_b = OBCV(compvec, c = ((), (j, i)), a = ((), (k, l)))
+                res.add_OBCV(alt_occ_b, prefactor_same_spin_beta)
+
+                ground_state_solver.GSE_Correspondent.semaphor_progress()
+
+        # opposite spin
+        for i in range(self.N_MO):
+            for j in range(self.N_MO):
+                for k in range(self.N_MO):
+                    for l in range(self.N_MO):
+                        # We calculate < OBV | c_j,q c_i,p a_k,p a_l,q | z > for both mixed cases:
+                        #   - p = a, q = b (alpha beta)
+                        #   - p = b, q = a (beta alpha)
+                        # In both cases this is equivalent to < OBV_p | c_i a_k | z_p > . < OBV_q | c_j a_l | z_q >
+
+                        prefactor_alpha_beta = 0.5 * self.mode_exchange_energy([i, j], [k, l], "ab")
+                        prefactor_beta_alpha = 0.5 * self.mode_exchange_energy([j, i], [l, k], "ab")
+
+                        # alpha beta
+                        alt_occ_a = OBCV(compvec, c = ((i,), (j,)), a = ((k,), (l,)))
+                        res.add_OBCV(alt_occ_a, prefactor_alpha_beta)
+                        # beta alpha
+                        alt_occ_b = OBCV(compvec, c = ((j,), (i,)), a = ((l,), (k,)))
+                        res.add_OBCV(alt_occ_b, prefactor_beta_alpha)
+
+                        ground_state_solver.GSE_Correspondent.semaphor_progress()
+
+        ground_state_solver.GSE_Correspondent.exit()
+
+        return res
 
 
+    def prepare_H_LE(self):
+        # Calculates H | LE > and stores it as a composite vector.
+        # Note that this is equivalent to (< LE | H)\hc, since H is Hermitian.
 
+        ground_state_solver.GSE_Correspondent.enter("Preparing H | LE > composite vector")
 
-        journal.exit()
+        self.LE_sol['H_LE'] = self.prepare_H_OBCV(self.LE_sol['sol'])
+
+        # Debug
+        ground_state_solver.GSE_Correspondent.write("Done! H | LE > found and expressed as a composite vector. Testing agreement with obtained LE energy")
+
+        alt_LE_E = self.LE_sol['H_LE'] * self.LE_sol['sol']
+
+        ground_state_solver.GSE_Correspondent.write(f"SCF-given LE g.s. energy: {self.LE_sol['E']:0.6f}; manual overlap integral calc.: {alt_LE_E:0.6f}")
+
+        if np.round(alt_LE_E, 6) == np.round(self.LE_sol['E'], 6):
+            ground_state_solver.GSE_Correspondent.write("  The values agree!")
+        else:
+            ground_state_solver.GSE_Correspondent.warning("The values do not agree.")
+
+        ground_state_solver.GSE_Correspondent.exit()
 
 
 
@@ -5968,28 +6372,72 @@ class ground_state_solver():
 
     def find_LE_solution(self, spec, **kwargs):
         # requires HF_method to be established, i.e. mol_init
-        journal.enter(f"Obtaining low-excitation solution with env. {self.HF_method}, spec {spec}", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Obtaining low-excitation solution with env. {self.HF_method}, spec {spec}", 1)
 
         if "mol_init" not in self.checklist or self.HF_method is None:
-            journal.error("Molecule not initialised. Aborting!")
+            ground_state_solver.GSE_Correspondent.error("Molecule not initialised. Aborting!")
 
         if "LE_sol" in self.checklist:
-            journal.warning("LE solution initialised before.")
+            ground_state_solver.GSE_Correspondent.warning("LE solution initialised before.")
             if self.LE_description["env"] != self.HF_method or self.LE_description["spec"] != spec:
-                journal.write(f"Previous solution found with a different spec ({self.LE_description["env"]}: {self.LE_description["spec"]})")
-            journal.exit()
+                ground_state_solver.GSE_Correspondent.write(f"Previous solution found with a different spec ({self.LE_description["env"]}: {self.LE_description["spec"]})")
+            ground_state_solver.GSE_Correspondent.exit()
             return None
 
         if spec not in self.low_excitation_methods[self.HF_method]:
-            journal.error(f"Unknown spec '{spec}'. Methods available for {self.HF_method}: {self.low_excitation_methods[self.HF_method].keys()}")
+            ground_state_solver.GSE_Correspondent.error(f"Unknown spec '{spec}'. Methods available for {self.HF_method}: {self.low_excitation_methods[self.HF_method].keys()}")
 
         self.LE_description["env"] = self.HF_method
         self.LE_description["spec"] = spec
 
         self.low_excitation_methods[self.HF_method][spec]["method"](**kwargs)
 
-        journal.exit()
+
+        # We check the norm
+        norm = self.LE_sol['sol'] * self.LE_sol['sol']
+
+        ground_state_solver.GSE_Correspondent.write(f"LE vector norm: {norm}")
+
+        # Derived properties
+        if not kwargs.get('skip_properties', False):
+            self.derive_LE_property_reduction_matrix()
+
+        self.prepare_H_LE()
+
+        ground_state_solver.GSE_Correspondent.exit()
         return(None)
+
+    # ----------------------------- Hybridization -----------------------------
+
+    def hybridize_dataset(self, ds, new_ds = None):
+        # ds is a loaded dataset
+        # new_ds, if provided, is the label of the new dataset created from the
+        # old one. If not provided, no new dataset is created.
+        # This can only be performed if the LE solution is known
+
+        if 'LE_sol' not in self.checklist:
+            ground_state_solver.GSE_Correspondent.error("Cannot hybridise dataset if LE solution not known.")
+        if ds not in self.disk_jockey.data_bulks:
+            ground_state_solver.GSE_Correspondent.error(f"Dataset '{ds}' not known.")
+
+        ds_sample = self.ds_samples[ds].copy()
+        ds_sample.activate_hybridization()
+
+        if new_ds is not None:
+            ds_meta = {
+                    "method" : "retrospective_hybridization",
+                    "params" : {
+                            "og_ds" : ds
+                        }
+                }
+            self.commit_new_dataset(new_ds, ds_sample, ds_meta)
+
+            self.measured_datasets.append(new_ds)
+
+            # Aggregator
+            self.save_dataset_to_aggregator(new_ds)
+
+        return ds_sample
 
     ###########################################################################
     ############################# Output methods ##############################
@@ -6001,7 +6449,7 @@ class ground_state_solver():
         self.user_actions += f"save_data\n"
         # Save user log
         self.disk_jockey.commit_datum_bulk("system", "user_actions", self.user_actions)
-        self.disk_jockey.commit_datum_bulk("system", "log", journal.dump())
+        self.disk_jockey.commit_datum_bulk("system", "log", ground_state_solver.GSE_Correspondent.dump())
         self.disk_jockey.commit_metadatum("system", "log", {
             "checklist" : self.checklist,
             "measured_datasets" : self.measured_datasets
@@ -6022,7 +6470,8 @@ class ground_state_solver():
         if "LE_sol" in self.checklist:
             LE_sol_encoded = {
                 "E" : self.LE_sol["E"],
-                "sol" : {str(k): v for k, v in self.LE_sol["sol"].items()}
+                "sol" : self.LE_sol['sol'].json_dump(),
+                "H_LE" : self.LE_sol['H_LE'].json_dump(),
                 }
             for prop in ["red", "CSRM", "TPM", "SRRM", "SOPM", "RSOPM", "RNCS"]:
                 if prop in self.LE_sol:
@@ -6054,32 +6503,37 @@ class ground_state_solver():
 
         if what_to_load is None:
             # Default option
-            self.load_data(["system", "self_analysis", "measured_datasets"])
+            self.load_data(["molecule", "system", "self_analysis", "measured_datasets"])
         else:
-            journal.enter("Loading data from the disk", 0)
+            ground_state_solver.GSE_Correspondent.enter("Loading data from the disk", 0)
             self.user_actions += f"load_data\n"
             # loads data using disk jockey
 
             # Firstly, let's see what we can load!
-            journal.write("Reading files on disk", 5)
+            ground_state_solver.GSE_Correspondent.write("Reading files on disk", 5)
             self.disk_jockey.load_data(["system", "diagnostics"]) # Always by default
             loaded_checklist = self.disk_jockey.metadata["system"]["log"]["checklist"]
-
 
             if load_specific_datasets is None:
                 load_specific_datasets = self.disk_jockey.metadata["system"]["log"]["measured_datasets"]
 
-            if "self_analysis" in what_to_load and "mol_init" in loaded_checklist:
-                journal.enter("Restoring self-analysis values", 3)
-                if "mol_init" not in self.checklist:
-                    self.disk_jockey.load_data(["molecule"])
+            if "molecule" in what_to_load:
+                ground_state_solver.GSE_Correspondent.enter(f"Loading molecule data")
+                self.disk_jockey.load_data(["molecule"])
+                self.load_mol_properties()
+
+                ground_state_solver.GSE_Correspondent.exit()
+
+
+            if "self_analysis" in what_to_load:
+                ground_state_solver.GSE_Correspondent.enter("Restoring self-analysis values", 3)
+
                 self.disk_jockey.load_data(["self_analysis"])
 
                 loaded_phys_properties = self.disk_jockey.data_bulks["self_analysis"]["physical_properties"]
 
                 self.HF_method = loaded_phys_properties["HF_method"]
                 self.reference_state_energy = loaded_phys_properties["reference_state_energy"]
-                self.check_off("mol_init")
 
                 if "full_CI_sol" in loaded_checklist:
                     loaded_full_CI_sol = self.disk_jockey.data_bulks["self_analysis"]["full_CI_sol"]
@@ -6088,8 +6542,13 @@ class ground_state_solver():
                         "sol" : {self.occ_tuple_restore(k): v for k, v in loaded_full_CI_sol["sol"].items()},
                         "duration" : loaded_full_CI_sol.get("duration", 0)
                         }
+                    self.aggregator.set_default_value('E_FCI', loaded_full_CI_sol["E"])
                     self.check_off("full_CI_sol")
-                    journal.write("Results from SCF performed on the full CI loaded", 4)
+                    ground_state_solver.GSE_Correspondent.write("Results from SCF performed on the full CI loaded", 4)
+                    ground_state_solver.GSE_Correspondent.print_itemize({
+                        "Ground state energy" : self.FCI_sol['E'],
+                        "FCI calculation duration" : self.FCI_sol['duration']
+                        })
 
                 if "LE_sol" in loaded_checklist:
                     loaded_LE_sol = self.disk_jockey.data_bulks["self_analysis"]["LE_sol"]
@@ -6098,7 +6557,8 @@ class ground_state_solver():
                     self.LE_description["scope"] = [tuple(prom_label) for prom_label in self.LE_description["scope"]]
                     self.LE_sol = {
                         "E" : loaded_LE_sol["E"],
-                        "sol" : {self.str_to_prom_tuple(k): v for k, v in loaded_LE_sol["sol"].items()}
+                        "sol" : OBCV.json_load(loaded_LE_sol["sol"], M = self.N_MO, S = (self.S_alpha, self.S_beta)),
+                        "H_LE" : OBCV.json_load(loaded_LE_sol["H_LE"], M = self.N_MO, S = (self.S_alpha, self.S_beta))
                         }
                     for prop in ["red", "CSRM", "TPM", "SRRM", "SOPM", "RSOPM", "RNCS"]:
                         if prop in loaded_LE_sol:
@@ -6115,62 +6575,87 @@ class ground_state_solver():
                         "RNCS" : np.array(loaded_LE_sol["RNCS"])
                         }"""
                     self.check_off("LE_sol")
-                    journal.write(f"Results from diagonalisation on a low-excitation basis loaded", 4)
-                    journal.write(f"  -environment: {self.LE_description["env"]}", 4)
-                    journal.write(f"  -specification: {self.LE_description["spec"]}", 4)
-                    journal.write(f"  -scope: {self.LE_description["scope"]}", 4)
-                    journal.write(f"  -description: {self.LE_description["label"]}", 4)
-                    journal.write(f"  -parameters:", 4)
+                    ground_state_solver.GSE_Correspondent.write(f"Results from diagonalisation on a low-excitation basis loaded", 4)
+                    ground_state_solver.GSE_Correspondent.write(f"  -environment: {self.LE_description["env"]}", 4)
+                    ground_state_solver.GSE_Correspondent.write(f"  -specification: {self.LE_description["spec"]}", 4)
+                    ground_state_solver.GSE_Correspondent.write(f"  -scope: {self.LE_description["scope"]}", 4)
+                    ground_state_solver.GSE_Correspondent.write(f"  -description: {self.LE_description["label"]}", 4)
+                    ground_state_solver.GSE_Correspondent.write(f"  -parameters:", 4)
                     for param_name, param_val in self.LE_description["params"].items():
-                        journal.write(f"    -{param_name}: {param_val}", 4)
+                        ground_state_solver.GSE_Correspondent.write(f"    -{param_name}: {param_val}", 4)
 
-                journal.exit()
+
+
+                ground_state_solver.GSE_Correspondent.exit()
 
             if "measured_datasets" in what_to_load:
-                journal.enter("Restoring measured datasets", 3)
+                ground_state_solver.GSE_Correspondent.enter("Restoring measured datasets", 3)
 
                 for loaded_dataset in load_specific_datasets:
                     if loaded_dataset not in self.disk_jockey.data_nodes.keys():
-                        journal.warning(f"Requested dataset '{loaded_dataset}' not found on disk.")
+                        ground_state_solver.GSE_Correspondent.warning(f"Requested dataset '{loaded_dataset}' not found on disk.")
                     elif loaded_dataset in self.measured_datasets:
-                        journal.warning(f"Requested dataset '{loaded_dataset}' initialised during computation session. Loading aborted to not overwrite session data.")
+                        ground_state_solver.GSE_Correspondent.warning(f"Requested dataset '{loaded_dataset}' initialised during computation session. Loading aborted to not overwrite session data.")
                     else:
-                        journal.enter(f"Loading dataset '{loaded_dataset}'", 4)
+                        ground_state_solver.GSE_Correspondent.enter(f"Loading dataset '{loaded_dataset}'", 4)
                         for dataset_datum in self.disk_jockey.data_nodes[loaded_dataset]:
                             self.disk_jockey.load_datum(loaded_dataset, dataset_datum)
                         self.measured_datasets.append(loaded_dataset)
-                        journal.write(f"Results from dataset '{loaded_dataset}' loaded.", 4)
-                        journal.write(f"  -sampling method: {self.disk_jockey.metadata[loaded_dataset]["basis_samples"].get("method", "unknown")}", 4)
-                        journal.write(f"  -parameters:", 4)
-                        for param_name, param_val in self.disk_jockey.metadata[loaded_dataset]["basis_samples"]["params"].items():
-                            journal.write(f"    -{param_name}: {param_val}", 4)
 
-                        journal.exit()
-                # TODO create a Data Aggregator instance from the loaded measurements for user-generated plots!
-                journal.exit()
+                        self.ds_samples[loaded_dataset] = CS_sample.load_sample(self, **self.disk_jockey.data_bulks[loaded_dataset]["CS_sample"])
+                        self.ds_samples_meta[loaded_dataset] = self.disk_jockey.metadata[loaded_dataset]["CS_sample"]
 
-            journal.exit()
+                        ground_state_solver.GSE_Correspondent.write(f"Results from dataset '{loaded_dataset}' loaded.", 4)
+                        ground_state_solver.GSE_Correspondent.write(f"  -sampling method: {self.ds_samples_meta[loaded_dataset].get("method", "unknown")}", 4)
+                        ground_state_solver.GSE_Correspondent.write(f"  -parameters:", 4)
+                        for param_name, param_val in self.ds_samples_meta[loaded_dataset]["params"].items():
+                            ground_state_solver.GSE_Correspondent.write(f"    -{param_name}: {param_val}", 4)
 
+                        self.save_dataset_to_aggregator(loaded_dataset)
+
+                        ground_state_solver.GSE_Correspondent.exit()
+                ground_state_solver.GSE_Correspondent.exit()
+
+            ground_state_solver.GSE_Correspondent.exit()
+
+    def save_dataset_to_aggregator(self, ds):
+        # Reads Disk Jockey and stores data in Aggregator
+
+        for i in range(self.ds_samples[ds].N):
+            cur_dp = {
+                'ds' : ds,
+                'E [H]' : self.ds_samples[ds].E_ground[i],
+                'N' : i + 1,
+                'method' : self.ds_samples_meta[ds]["method"],
+                # scoring props
+                'E_ref' : self.reference_state_energy,
+                'E_FCI' : self.FCI_sol.get('E', None),
+                'E_CISD' : self.LE_sol.get('E', None)
+                }
+
+            for meta_param, meta_val in self.ds_samples_meta[ds]["params"].items():
+                if meta_param != 'N':
+                    cur_dp[meta_param] = meta_val
+
+            self.aggregator.add_dp(cur_dp)
 
     # ------------------------------- Plotting --------------------------------
 
     def plot_datasets(self, reference_energies = None):
         # Plots energy against configuration size
-        journal.enter("Plotting obtained measurements", 1)
+        ground_state_solver.GSE_Correspondent.enter("Plotting obtained measurements", 1)
 
         plt.title(f"[{self.ID}] Ground state estimate with Monte Carlo")
         plt.xlabel("Basis size")
         plt.ylabel("E [Hartree]")
 
         for i in range(len(self.measured_datasets)):
-            journal.write(f"Collecting data from dataset '{self.measured_datasets[i]}'", 5)
-            ds_val = self.disk_jockey.data_bulks[self.measured_datasets[i]]["result_energy_states"]
-            # ds_val is a list of dicts - here we cast it into plottable arrays
+            ground_state_solver.GSE_Correspondent.write(f"Collecting data from dataset '{self.measured_datasets[i]}'", 5)
             N_space = []
             E_space = []
-            for row in ds_val:
-                N_space.append(row["N"])
-                E_space.append(row["E [H]"])
+            for j in range(self.ds_samples[self.measured_datasets[i]].N):
+                N_space.append(j + 1)
+                E_space.append(self.ds_samples[self.measured_datasets[i]].E_ground[j])
             plt.plot(N_space, E_space, "x", label = self.measured_datasets[i])
 
         if "mol_init" in self.checklist:
@@ -6214,16 +6699,16 @@ class ground_state_solver():
             'right', functions=(H_to_K, K_to_H))
         secax_y.set_ylabel(r'$E\ [K]$')
 
-        journal.write(f"Displaying plot", 5)
+        ground_state_solver.GSE_Correspondent.write(f"Displaying plot", 5)
         plt.legend()
         plt.tight_layout()
         plt.show()
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
     def plot_datasets_extra(self, aggregate = False, reference_energies = None):
         # Plots energy against configuration size
-        journal.enter("Plotting obtained measurements", 1)
+        ground_state_solver.GSE_Correspondent.enter("Plotting obtained measurements", 1)
 
         plt.title(f"[{self.ID}] Ground state estimate with Monte Carlo")
         plt.xlabel("1/sqrt(Basis size)")
@@ -6237,15 +6722,12 @@ class ground_state_solver():
         fitted_datalines = []
 
         for i in range(len(self.measured_datasets)):
-            journal.write(f"Collecting data from dataset '{self.measured_datasets[i]}'", 5)
-            ds_val = self.disk_jockey.data_bulks[self.measured_datasets[i]]["result_energy_states"]
-            # ds_val is a list of dicts - here we cast it into plottable arrays
+            ground_state_solver.GSE_Correspondent.write(f"Collecting data from dataset '{self.measured_datasets[i]}'", 5)
             N_space = []
             E_space = []
-            trim_i = 0
-            for row in ds_val:
-                N_space.append(row["N"])
-                E_space.append(row["E [H]"])
+            for j in range(self.ds_samples[self.measured_datasets[i]].N):
+                N_space.append(j + 1)
+                E_space.append(self.ds_samples[self.measured_datasets[i]].E_ground[j])
 
             while(N_space[trim_i] < min_N):
                 trim_i += 1
@@ -6267,7 +6749,7 @@ class ground_state_solver():
             E_zero = c_best
             E_zero_err = c_err / sigma_zero
 
-            journal.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
+            ground_state_solver.GSE_Correspondent.write(f"Value of lin fit at x = 0: {E_zero} +- {E_zero_err}.sigma_0, where sigma_0 is the error on a single datapoint.")
 
             plt.errorbar(sqinv_N_space, E_space, yerr = sqinv_N_space_yerr, fmt = 'x', capsize = 3, label = self.measured_datasets[i])
             plt.plot(linfit_xspace, l_best * linfit_xspace + c_best, label = 'Linear fit')
@@ -6318,12 +6800,12 @@ class ground_state_solver():
         secax_y.set_ylabel(r'$E\ [K]$')
 
 
-        journal.write(f"Displaying plot", 5)
+        ground_state_solver.GSE_Correspondent.write(f"Displaying plot", 5)
         plt.legend()
         plt.tight_layout()
         plt.show()
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
     def plot_datasets_against_param(self, param_name, param_label = None, reference_energies = None):
         # plots only the final value of each dataset against a parameter value in the dataset's metadata
@@ -6332,7 +6814,7 @@ class ground_state_solver():
         if param_label is None:
             param_label = param_name
 
-        journal.enter(f"Plotting obtained measurements against parameter '{param_name}'", 1)
+        ground_state_solver.GSE_Correspondent.enter(f"Plotting obtained measurements against parameter '{param_name}'", 1)
 
         plt.title(f"[{self.ID}] Ground state estimate against {param_label}")
         plt.xlabel(param_label)
@@ -6342,19 +6824,17 @@ class ground_state_solver():
         ground_state_energy_space = []
 
         for i in range(len(self.measured_datasets)):
-            journal.write(f"Collecting data from dataset '{self.measured_datasets[i]}'", 5)
-            ds_val = self.disk_jockey.data_bulks[self.measured_datasets[i]]["result_energy_states"]
-            # ds_val is a list of dicts - here we cast it into plottable arrays
+            ground_state_solver.GSE_Correspondent.write(f"Collecting data from dataset '{self.measured_datasets[i]}'", 5)
             N_space = []
             E_space = []
-            for row in ds_val:
-                N_space.append(row["N"])
-                E_space.append(row["E [H]"])
+            for j in range(self.ds_samples[self.measured_datasets[i]].N):
+                N_space.append(j + 1)
+                E_space.append(self.ds_samples[self.measured_datasets[i]].E_ground[j])
 
             max_N_i = np.argmax(N_space)
             min_E = E_space[max_N_i]
 
-            param_space.append(self.disk_jockey.metadata[self.measured_datasets[i]]["basis_samples"]["params"][param_name])
+            param_space.append(self.ds_samples_meta[self.measured_datasets[i]]["params"][param_name])
             ground_state_energy_space.append(min_E)
 
         if "mol_init" in self.checklist:
@@ -6385,12 +6865,12 @@ class ground_state_solver():
 
         plt.scatter(param_space, ground_state_energy_space, label = "$E_{min}$ in datasets", marker = "x")
 
-        journal.write(f"Displaying plot", 5)
+        ground_state_solver.GSE_Correspondent.write(f"Displaying plot", 5)
         plt.legend()
         plt.tight_layout()
         plt.show()
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
     def plot_single_excitation_closed_shell_heatmap(self, ax = None, trim_M = None):
 
@@ -6547,8 +7027,8 @@ class ground_state_solver():
         assert "LE_sol" in self.checklist
         assert "CSRM" in self.LE_sol
 
-        journal.enter("Plotting the closed-shell reduction matrix")
-        journal.print_matrix(self.LE_sol["CSRM"], "CSRM")
+        ground_state_solver.GSE_Correspondent.enter("Plotting the closed-shell reduction matrix")
+        ground_state_solver.GSE_Correspondent.print_matrix(self.LE_sol["CSRM"], "CSRM")
 
         if ax is None:
             ax = plt.gca()
@@ -6604,14 +7084,14 @@ class ground_state_solver():
         ax.grid(which="minor", color="b", linestyle='-', linewidth=3)
         ax.tick_params(which="minor", bottom=False, left=False)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         return(heatmap, cbar)
 
     def plot_LE_TPM(self, spin = "a", log_plot = True, ax = None):
         self.user_actions += f"plot_LE_TPM\n"
 
-        journal.enter("Plotting the transition prevalence matrix", 5)
+        ground_state_solver.GSE_Correspondent.enter("Plotting the transition prevalence matrix", 5)
 
         assert "LE_sol" in self.checklist
         assert "TPM" in self.LE_sol
@@ -6663,14 +7143,14 @@ class ground_state_solver():
         ax.grid(which="minor", color="b", linestyle='-', linewidth=3)
         ax.tick_params(which="minor", bottom=False, left=False)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         return(heatmap, cbar)
 
     def plot_LE_SRRM(self, spin = "a", log_plot = True, ax = None):
         self.user_actions += f"plot_LE_SRRM\n"
 
-        journal.enter("Plotting the spin-reduced reduction matrix", 5)
+        ground_state_solver.GSE_Correspondent.enter("Plotting the spin-reduced reduction matrix", 5)
 
         assert "LE_sol" in self.checklist
         assert "SRRM" in self.LE_sol
@@ -6722,14 +7202,14 @@ class ground_state_solver():
         ax.grid(which="minor", color="b", linestyle='-', linewidth=3)
         ax.tick_params(which="minor", bottom=False, left=False)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         return(heatmap, cbar)
 
     def plot_LE_SOPM(self, spin = "a", log_plot = True, ax = None):
         self.user_actions += f"plot_LE_SOPM\n"
 
-        journal.enter("Plotting the spin-reduced reduction matrix", 5)
+        ground_state_solver.GSE_Correspondent.enter("Plotting the spin-reduced reduction matrix", 5)
 
         assert "LE_sol" in self.checklist
         assert "SOPM" in self.LE_sol
@@ -6781,14 +7261,14 @@ class ground_state_solver():
         ax.grid(which="minor", color="b", linestyle='-', linewidth=3)
         ax.tick_params(which="minor", bottom=False, left=False)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         return(heatmap, cbar)
 
     def plot_LE_RSOPM(self, spin = "a", log_plot = True, ax = None):
         self.user_actions += f"plot_LE_RSOPM\n"
 
-        journal.enter("Plotting the reduced simultanous occupancy proportion matrix", 5)
+        ground_state_solver.GSE_Correspondent.enter("Plotting the reduced simultanous occupancy proportion matrix", 5)
 
         assert "LE_sol" in self.checklist
         assert "RSOPM" in self.LE_sol
@@ -6840,73 +7320,73 @@ class ground_state_solver():
         ax.grid(which="minor", color="b", linestyle='-', linewidth=3)
         ax.tick_params(which="minor", bottom=False, left=False)
 
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.exit()
 
         return(heatmap, cbar)
 
     # ------------------------------- Printing --------------------------------
 
     def print_singlet_info(self, top_N_closed_shells = 5):
-        journal.enter("Reporting on singlet Spin-Adapted Configurations", 0)
+        ground_state_solver.GSE_Correspondent.enter("Reporting on singlet Spin-Adapted Configurations", 0)
         if "full_CI_sol" not in self.checklist:
-            journal.write("Full CI solution not known, aborting")
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.write("Full CI solution not known, aborting")
+            ground_state_solver.GSE_Correspondent.exit()
             return(None)
-        journal.enter("Closed-shell Slater determinants")
+        ground_state_solver.GSE_Correspondent.enter("Closed-shell Slater determinants")
         closed_shell_proj, closed_shell_N = self.closed_shell_projection()
-        journal.write(f"Norm squared of projection onto all {closed_shell_N} closed-shell states = {closed_shell_proj:0.5f}")
-        journal.write(f"Top {top_N_closed_shells} closed shell occupancies are:")
+        ground_state_solver.GSE_Correspondent.write(f"Norm squared of projection onto all {closed_shell_N} closed-shell states = {closed_shell_proj:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"Top {top_N_closed_shells} closed shell occupancies are:")
         top_N_closed_shell_states = self.get_top_closed_shells(top_N_closed_shells)
         for i in range(top_N_closed_shells):
             prom_label = self.get_prom_label(top_N_closed_shell_states[i][1], hr = True)
-            journal.write(f"  {i+1}) Coef = {top_N_closed_shell_states[i][0]:0.4f}; occ. = {top_N_closed_shell_states[i][1]} (prom ({prom_label[0]}) -> ({prom_label[1]}))")
-        journal.exit()
-        journal.enter("Two-open-shell singlet SACs")
+            ground_state_solver.GSE_Correspondent.write(f"  {i+1}) Coef = {top_N_closed_shell_states[i][0]:0.4f}; occ. = {top_N_closed_shell_states[i][1]} (prom ({prom_label[0]}) -> ({prom_label[1]}))")
+        ground_state_solver.GSE_Correspondent.exit()
+        ground_state_solver.GSE_Correspondent.enter("Two-open-shell singlet SACs")
         single_exc_proj, single_exc_N = self.single_excitation_singlets_projection()
-        journal.write(f"Total square norm of the projection into all {single_exc_N} two-open-shell SAC singlets is {single_exc_proj:0.5f}")
-        journal.exit()
-        journal.write(f"The total space of singlet SACs with up to two open shells is {closed_shell_N + single_exc_N}-dimensional; with norm square projection {closed_shell_proj + single_exc_proj:0.5f}")
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"Total square norm of the projection into all {single_exc_N} two-open-shell SAC singlets is {single_exc_proj:0.5f}")
+        ground_state_solver.GSE_Correspondent.exit()
+        ground_state_solver.GSE_Correspondent.write(f"The total space of singlet SACs with up to two open shells is {closed_shell_N + single_exc_N}-dimensional; with norm square projection {closed_shell_proj + single_exc_proj:0.5f}")
+        ground_state_solver.GSE_Correspondent.exit()
 
     def print_UHF_low_excitation_info(self, top_N_single_excitation = 5, top_N_simulatenous_excitation = 10):
-        journal.enter("Reporting on low-excitation configurations for inequal MOs", 0)
+        ground_state_solver.GSE_Correspondent.enter("Reporting on low-excitation configurations for inequal MOs", 0)
         if "full_CI_sol" not in self.checklist:
-            journal.warning("Full CI solution not known, aborting")
-            journal.exit()
+            ground_state_solver.GSE_Correspondent.warning("Full CI solution not known, aborting")
+            ground_state_solver.GSE_Correspondent.exit()
             return(None)
 
         ref_a, ref_b = self.get_ref_state()
         ref_state_component = self.ground_state_component(ref_a, ref_b)
         ref_state_proj = ref_state_component * ref_state_component
-        journal.write(f"No-excitation (reference) state norm squared ground state projection = {ref_state_proj:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"No-excitation (reference) state norm squared ground state projection = {ref_state_proj:0.5f}")
 
 
-        journal.enter("Single-excitation Slater determinants")
+        ground_state_solver.GSE_Correspondent.enter("Single-excitation Slater determinants")
         single_exc_top, single_exc_N, single_exc_proj = self.get_top_single_excitation_states(top_N_single_excitation)
         single_exc_N_a, single_exc_N_b = single_exc_N
         single_exc_proj_a, single_exc_proj_b = single_exc_proj
-        journal.write(f"For all single-excitation Slater determinants:")
-        journal.write(f"  -Exc. on spin alpha: {single_exc_N_a} states with norm squared projection {single_exc_proj_a:0.5f}")
-        journal.write(f"  -Exc. on spin beta: {single_exc_N_b} states with norm squared projection {single_exc_proj_b:0.5f}")
-        journal.write(f"  -In total: {single_exc_N_a + single_exc_N_b} states with norm squared projection {single_exc_proj_a + single_exc_proj_b:0.5f}")
-        journal.write(f"Top {len(single_exc_top[0])} Slater determinants with one excited spin-alpha electron:")
+        ground_state_solver.GSE_Correspondent.write(f"For all single-excitation Slater determinants:")
+        ground_state_solver.GSE_Correspondent.write(f"  -Exc. on spin alpha: {single_exc_N_a} states with norm squared projection {single_exc_proj_a:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"  -Exc. on spin beta: {single_exc_N_b} states with norm squared projection {single_exc_proj_b:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"  -In total: {single_exc_N_a + single_exc_N_b} states with norm squared projection {single_exc_proj_a + single_exc_proj_b:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"Top {len(single_exc_top[0])} Slater determinants with one excited spin-alpha electron:")
         for i in range(len(single_exc_top[0])):
-            journal.write(f"  {i+1}) Coef = {single_exc_top[0][i][0]:0.4f}; promotion {single_exc_top[0][i][2]}")
-        journal.write(f"Top {len(single_exc_top[1])} Slater determinants with one excited spin-beta electron:")
+            ground_state_solver.GSE_Correspondent.write(f"  {i+1}) Coef = {single_exc_top[0][i][0]:0.4f}; promotion {single_exc_top[0][i][2]}")
+        ground_state_solver.GSE_Correspondent.write(f"Top {len(single_exc_top[1])} Slater determinants with one excited spin-beta electron:")
         for i in range(len(single_exc_top[1])):
-            journal.write(f"  {i+1}) Coef = {single_exc_top[1][i][0]:0.4f}; promotion {single_exc_top[1][i][2]}")
-        journal.exit()
+            ground_state_solver.GSE_Correspondent.write(f"  {i+1}) Coef = {single_exc_top[1][i][0]:0.4f}; promotion {single_exc_top[1][i][2]}")
+        ground_state_solver.GSE_Correspondent.exit()
 
-        journal.enter("Simultaneourly excited Slater deteminants")
+        ground_state_solver.GSE_Correspondent.enter("Simultaneourly excited Slater deteminants")
         sim_exc_top, sim_exc_N, sim_exc_proj = self.get_top_simultaneously_excited_states(top_N_simulatenous_excitation)
-        journal.write(f"Total square norm of the projection into all {sim_exc_N} simultaneously-excited Slater determinants: {sim_exc_proj:0.5f}")
-        journal.write(f"Top {len(sim_exc_top)} simultaneously-excited Slater determinants:")
+        ground_state_solver.GSE_Correspondent.write(f"Total square norm of the projection into all {sim_exc_N} simultaneously-excited Slater determinants: {sim_exc_proj:0.5f}")
+        ground_state_solver.GSE_Correspondent.write(f"Top {len(sim_exc_top)} simultaneously-excited Slater determinants:")
         for i in range(len(sim_exc_top)):
-            journal.write(f"  {i+1}) Coef = {sim_exc_top[i][0]:0.4f}; promotion {sim_exc_top[i][2]}")
-        journal.exit()
+            ground_state_solver.GSE_Correspondent.write(f"  {i+1}) Coef = {sim_exc_top[i][0]:0.4f}; promotion {sim_exc_top[i][2]}")
+        ground_state_solver.GSE_Correspondent.exit()
 
-        journal.write(f"The total space of states with up to one excitation on either spin subspace is {1 + single_exc_N_a + single_exc_N_b + sim_exc_N}-dimensional; with norm square projection {ref_state_proj + single_exc_proj_a + single_exc_proj_b + sim_exc_proj:0.5f}")
-        journal.exit()
+        ground_state_solver.GSE_Correspondent.write(f"The total space of states with up to one excitation on either spin subspace is {1 + single_exc_N_a + single_exc_N_b + sim_exc_N}-dimensional; with norm square projection {ref_state_proj + single_exc_proj_a + single_exc_proj_b + sim_exc_proj:0.5f}")
+        ground_state_solver.GSE_Correspondent.exit()
 
 
 

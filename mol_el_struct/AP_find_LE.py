@@ -1,0 +1,82 @@
+
+###############################################################################
+########################## CALCULATION ACCESS POINT ###########################
+###############################################################################
+# This is an access point for the simulation which calculates the mol-el g.s. E
+# for varying separation coefficient for a diatomic molecule.
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from pyscf import gto, scf, fci
+from mol_solver_degenerate import ground_state_solver
+
+from coherent_states.CS_Thouless import CS_Thouless
+from coherent_states.CS_sample import CS_sample
+
+import functions
+
+# AP header
+from AP_catalogue import sep_coef_AP
+
+from project_management_utils.Journal import journal
+
+params = sep_coef_AP.process_cmd_args()
+
+cur_molecule = params["mol"]
+N = params["N"]
+N_sub = params["N_sub"]
+method = params["method"]
+rs = params["sr"]
+sym = params["sym"]
+heur = params["heur"]
+freeze_basis = (params["freeze_basis"] == 1)
+load_analysis = (params["load_analysis"] == 1)
+load_base_dist = (params["load_base_dist"] == 1)
+c_restrict = params["c_restrict"]
+ds_id = params["ds_id"]
+sys_id = params["sys_id"]
+abf_basis = params["basis"]
+number_of_MOs = params["N_MO"]
+if number_of_MOs == 0:
+    number_of_MOs = None
+
+# We prepare the journal properties
+journal.set_yes(True)
+
+
+#nontrivial_separations = [0.5, 0.6, 0.7, 0.85, 1.2, 1.4, 1.7, 2.0]
+#nontrivial_separations = [0.8, 0.9, 0.95, 1.05, 1.1, 1.15, 1.3]
+nontrivial_separations = [1.3, 1.4, 1.7, 2.0]
+
+global_ds_label = f"{ds_id}_{N}_{N_sub}"
+if rs != "ai":
+    global_ds_label += f"_{rs}"
+if freeze_basis == False:
+    global_ds_label += "_nf"
+
+# -------------- ONLY CALCULATION ----------
+
+
+# Build the solvers for each separation. The first one is at normal distance and determines the basis
+mol_solvers = {} # [sep coef] = ground_state_solver object
+
+if freeze_basis or (c_restrict == 0 or c_restrict == 1):
+    # Standard sep
+    mol_solvers[1.0] = ground_state_solver(f"{cur_molecule}_{sys_id}_dist=1.0")
+    mol_solvers[1.0].initialise_molecule(cur_molecule, scale = 1.0, basis = abf_basis, N_MO = number_of_MOs)
+    mol_solvers[1.0].find_LE_solution("SE", diag_alg = "SCF")
+
+    #mol_solvers[1.0].load_data(['molecule', 'self_analysis', 'measured_datasets'], ['CO_S_i0_50_50_rp'])
+
+    #mol_solvers[1.0].hybridize_dataset('CO_S_i0_50_50_rp', 'CO_S_i0_50_50_rp_H')
+
+    #mol_solvers[1.0].plot_datasets()
+
+    mol_solvers[1.0].save_data()
+
+
+
+journal.close_journal()
+
+

@@ -23,7 +23,7 @@ from molecules_abstract import *
 
 #nontrivial_separations = [0.5, 0.6, 0.7, 0.85, 1.2, 1.4, 1.7, 2.0]
 #nontrivial_separations = [0.8, 0.9, 0.95, 1.05, 1.1, 1.15, 1.3]
-nontrivial_separations = [0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.05, 1.15, 1.2, 1.3, 1.4, 1.7, 2.0]
+nontrivial_separations = []#[0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.05, 1.15, 1.2, 1.3, 1.4, 1.7, 2.0]
 
 
 ds_id = "CO_S"
@@ -39,14 +39,6 @@ abf_basis = "cc-pvdz"
 
 if number_of_NOs is not None:
     sys_id += f"_N_MO={number_of_NOs}"
-
-# Assemble the molecules we work with
-mol_objs = {} # [sep coef] = pyscf.gto.mol object
-cur_am = mol_catalogue[cur_molecule]
-cur_am.basis = abf_basis
-
-for separation_coef in [1.0] + nontrivial_separations:
-    mol_objs[separation_coef] = cur_am.get_gto_Mole(separation_coef)
 
 # -------------- PLOTTING -------------
 
@@ -75,7 +67,6 @@ E_base_err = {} # [dataset label] = E base err
 mol_solvers = {} # [sep coef] = ground_state_solver object
 # Standard sep
 mol_solvers[1.0] = ground_state_solver(f"{cur_molecule}_{sys_id}_dist=1.0")
-mol_solvers[1.0].initialise_molecule(mol_objs[1.0], HF_method = "RHF", N_MO = number_of_NOs)
 
 # for the base separation, we actually don't care about the _nf suffix.
 base_sep_dataset_buf = {}
@@ -84,7 +75,7 @@ for ds in datasets_to_load:
     base_sep_dataset_buf[ds] = ds.rstrip('_nf')
     base_sep_datasets_to_load.append(base_sep_dataset_buf[ds])
 
-mol_solvers[1.0].load_data(["self_analysis", "measured_datasets"], base_sep_datasets_to_load)
+mol_solvers[1.0].load_data(["molecule", "self_analysis", "measured_datasets"], base_sep_datasets_to_load)
 
 mol_solvers[1.0].print_singlet_info()
 #mol_solvers[1.0].full_CI_sol()
@@ -116,8 +107,7 @@ mol_solvers[1.0].save_data()
 for i in range(len(nontrivial_separations)):
     separation_coef = nontrivial_separations[i]
     mol_solvers[separation_coef] = ground_state_solver(f"{cur_molecule}_{sys_id}_dist={separation_coef}")
-    mol_solvers[separation_coef].initialise_molecule(mol_objs[separation_coef], HF_method = "RHF", N_MO = number_of_NOs)
-    mol_solvers[separation_coef].load_data(["self_analysis", "measured_datasets"], datasets_to_load)
+    mol_solvers[separation_coef].load_data(["molecule", "self_analysis", "measured_datasets"], datasets_to_load)
     #mol_solvers[separation_coef].full_CI_sol()
     #mol_solvers[separation_coef].find_LE_solution("SE", diag_alg = "SCF")
     #mol_solvers[separation_coef].find_ground_state("Qubit_from_z_tensor", z = basis_sample_z_tensor, dataset_label = global_ds_label)
@@ -206,7 +196,7 @@ fig, (ax_top, ax_bot) = plt.subplots(
     gridspec_kw={"height_ratios": [1, 2], "hspace": 0.05}
 )
 
-plt.suptitle(fr"{cur_am.label} ground state energy against bond length coef.")
+plt.suptitle(fr"{mol_catalogue[cur_molecule].label} ground state energy against bond length coef.")
 
 ax_bot.set_xlabel("Atom separation coef.")
 

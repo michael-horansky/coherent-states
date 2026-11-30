@@ -66,6 +66,7 @@ def permutation_signature(arr):
 
 class CS_Thouless(CS_Base):
 
+    class_name = "Thouless"
 
     @classmethod
     def null_state(cls, M, S):
@@ -123,6 +124,8 @@ class CS_Thouless(CS_Base):
 
         # Descriptor properties
         self.class_name = "Thouless"
+
+    # -------------------------- Overlap < CS | CS > --------------------------
 
     def overlap(self, other, c = [], a = []):
         # We assume that M, S match
@@ -403,6 +406,21 @@ class CS_Thouless(CS_Base):
             det_sign, det_abs = np.linalg.slogdet(fast_M)
             return(const_sign * cb_sign * det_sign, det_abs)
 
+    # ----------------------- Overlap < f. o. b. | CS > -----------------------
+
+    def slog_unnorm_component(self, m):
+
+        b = []
+        a = []
+        for i in range(self.S):
+            if m[i] == 0:
+                b.append(i)
+        for i in range(self.S, self.M):
+            if m[i] == 1:
+                a.append(i - self.S)
+        r = len(a)
+        det_sign, det_abs = np.linalg.slogdet(np.take(np.take(self.z), a, axis = 0), b, axis = 1)
+        return (sign(r) * det_sign, det_abs)
 
 
 

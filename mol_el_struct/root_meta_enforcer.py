@@ -1,7 +1,7 @@
 import json
 
-sys_name = "N2_ccpVDZ_N_MO=13"
-ds_name = "CO_S" # Correlated occupancy - Structured conditioning
+sys_name = "N2_ccpVDZ_N_MO=11"
+ds_name = "H_CO_S" # Correlated occupancy - Structured conditioning
 
 N = 50
 N_sub = 50
@@ -16,7 +16,7 @@ repeats = 20
 
 
 
-nodes = {"basis_samples" : ["pkl", "json"], "result_energy_states" : ["csv", "pkl"]}
+nodes = {"CS_sample" : ["pkl", "json"]}
 
 
 

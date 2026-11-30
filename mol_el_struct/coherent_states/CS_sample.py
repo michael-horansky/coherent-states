@@ -1,16 +1,17 @@
 # This class does not inherit from CS_base
 # Instead, it provides a method to cook up your own sample of CS states and then pass an instance of this to a ground state solver
 
-#from mol_solver_degenerate import ground_state_solver
 from coherent_states.CS_base import CS_Base
 import numpy as np
 import scipy as sp
+
+from coherent_states.CS_catalogue import CS_catalogue
 
 from project_management_utils.Correspondent import Correspondent
 
 EPS = np.finfo(float).eps # machine precision. Used to score parameters by condition number.
 
-def lowest_E_safe(H, S, tol = 1e-14):
+def lowest_eigenval_safe(H, S, tol = 1e-14):
     # Safe min eigenval solver
     # H : matrix whose eigenvalue we're solving
     # S : overlap matrix for basis
@@ -25,9 +26,43 @@ def lowest_E_safe(H, S, tol = 1e-14):
 
 class CS_sample:
 
+    # -------------------------------------------------------------------------
+    # --------------------------- class properties ----------------------------
+    # -------------------------------------------------------------------------
+
+    # ------------------------------ properties -------------------------------
+
     CS_sample_Correspondent = Correspondent({"ID" : "CS_Sample", "label" : "CS Sample", "color" : ("magenta", False)})
 
-    def __init__(self, solver, CS_class, add_ref_state = True):
+    # -------------------------------- methods --------------------------------
+
+    @classmethod
+    def load_sample(cls, solver, CS_class, hybridize, z_tensor, S, H, S_cond, E_ground, S_hybrid, H_hybrid, duration):
+
+        loaded_sample = cls(solver, CS_catalogue[CS_class], add_ref_state = False, hybridize = hybridize)
+
+        for n in range(len(z_tensor)):
+            loaded_sample.basis.append([ loaded_sample.CS_class(loaded_sample.M, loaded_sample.S_alpha, z_tensor[n][0]), loaded_sample.CS_class(loaded_sample.M, loaded_sample.S_beta, z_tensor[n][1]) ])
+
+        loaded_sample.S = [x.copy() for x in S]
+        loaded_sample.H = [x.copy() for x in H]
+        loaded_sample.S_cond = S_cond.copy()
+        loaded_sample.E_ground = E_ground.copy()
+
+        loaded_sample.S_hybrid = S_hybrid.copy()
+        loaded_sample.H_hybrid = H_hybrid.copy()
+
+        loaded_sample.duration = duration
+
+        loaded_sample.N = len(loaded_sample.E_ground)
+
+        return loaded_sample
+
+    # -------------------------------------------------------------------------
+    # -------------------------- instance properties --------------------------
+    # -------------------------------------------------------------------------
+
+    def __init__(self, solver, CS_class, add_ref_state = True, hybridize = False):
         # Solver is an instance of ground_state_solver
         # CS_class is a class which inherits from CS_base
         self.solver = solver
@@ -50,19 +85,97 @@ class CS_sample:
         self.S_cond = [] # S_cond[n] = condition number of the overlap on the first n basis vectors
         self.E_ground = [] # E[n] = ground state energy restricted to the first n basis vectors
 
+        self.hybridize = hybridize
+        self.S_hybrid = [] # S_hybrid[i] = < CISD | basis[i] >
+        self.H_hybrid = [] # H_hybrid[i] = < CISD | H | basis[i] >
+
         # If not stated otherwise, we populate the sample with the reference state
         if add_ref_state:
             z_ref_alpha = self.CS_class.null_state(self.M, self.S_alpha)
             z_ref_beta = self.CS_class.null_state(self.M, self.S_beta)
-            self.add_basis_vector([z_ref_alpha, z_ref_beta], self.solver.reference_state_energy, [], [])
-            self.S_cond.append(1.0)
+
+            ref_S_hybrid = None
+            ref_E_hybrid = None
+            if self.hybridize:
+                ref_S_hybrid = self.solver.LE_overlap((z_ref_alpha, z_ref_beta)) # TODO this is trivial and should be stored by ground_state_solver
+                ref_E_hybrid = self.solver.LE_H_overlap((z_ref_alpha, z_ref_beta)) # TODO same
+
+            self.add_basis_vector(
+                basis_vector = [z_ref_alpha, z_ref_beta],
+                self_E = self.solver.reference_state_energy,
+                S_part = [],
+                H_part = [],
+                new_S_cond = np.linalg.cond(self.get_S([], ref_S_hybrid)),
+                new_S_hybrid = ref_S_hybrid,
+                new_E_hybrid = ref_E_hybrid
+                )
             self.E_ground.append(self.solver.reference_state_energy)
 
         # output trackers
         self.number_of_refinements = 0
 
+        # Real-time timer
+        self.duration = 0
 
-    def add_basis_vector(self, basis_vector, self_E = None, S_part = None, H_part = None):
+    def copy(self):
+        res = CS_sample(self.solver, self.CS_class, add_ref_state = False, hybridize = self.hybridize)
+
+
+        for n in range(self.N):
+            res.basis.append([ res.CS_class(res.M, res.S_alpha, self.basis[n][0].z), res.CS_class(res.M, res.S_beta, self.basis[n][1].z) ])
+
+        res.S = [x.copy() for x in self.S]
+        res.H = [x.copy() for x in self.H]
+        res.S_cond = self.S_cond.copy()
+        res.E_ground = self.E_ground.copy()
+
+        res.S_hybrid = self.S_hybrid.copy()
+        res.H_hybrid = self.H_hybrid.copy()
+
+        res.duration = self.duration
+
+        res.N = self.N
+
+        return res
+
+
+    def activate_hybridization(self):
+        # Used to retrospectively hybridize the energy results.
+        # Note that retrospective hybridization does no redo the sampling,
+        # which was LE-ignorant.
+        if self.hybridize:
+            CS_sample.CS_sample_Correspondent.warning('Attempting to retrospectively hybridize an already hybrid CS sample.')
+            return
+
+        self.hybridize = True
+
+        sem_A = CS_sample.CS_sample_Correspondent.enter("Hybridizing sample", semaphored = True, label = 'hybrid', width = 28, tau_space = self.N, update_on_every_tick = True)
+
+        for n in range(self.N):
+            self.S_hybrid[n] = self.solver.LE_overlap(self.basis[n])
+            self.H_hybrid[n] = self.solver.LE_H_overlap(self.basis[n])
+
+            cur_S_matrix = self.get_S(trim = n + 1)
+            cur_H_matrix = self.get_H(trim = n + 1)
+
+            CS_sample.CS_sample_Correspondent.write("Behold")
+            CS_sample.CS_sample_Correspondent.print_matrix(cur_S_matrix, "S")
+            CS_sample.CS_sample_Correspondent.print_matrix(cur_H_matrix, "H")
+
+
+
+            # update S_cond and E_ground
+            self.S_cond[n] = np.linalg.cond(cur_S_matrix)
+            self.E_ground[n] = lowest_eigenval_safe(cur_H_matrix, cur_S_matrix)
+            CS_sample.CS_sample_Correspondent.write(f"S_cond = {self.S_cond[n]}")
+            CS_sample.CS_sample_Correspondent.write(f"E_ground = {self.E_ground[n]}")
+
+            CS_sample.CS_sample_Correspondent.semaphor_progress(S_ID = sem_A)
+
+        self.duration += CS_sample.CS_sample_Correspondent.exit()
+
+
+    def add_basis_vector(self, basis_vector, self_E = None, S_part = None, H_part = None, new_S_cond = None, new_S_hybrid = None, new_E_hybrid = None):
         # basis_vector = [instance of CS_class, instance of CS_class]
         self.basis.append(basis_vector)
 
@@ -85,6 +198,10 @@ class CS_sample:
         self.S[self.N].append(1.0)
         self.H[self.N].append(self_E)
 
+        self.S_cond.append(new_S_cond)
+        self.S_hybrid.append(new_S_hybrid)
+        self.H_hybrid.append(new_E_hybrid)
+
         self.N += 1
 
     def get_z_tensor(self):
@@ -95,6 +212,21 @@ class CS_sample:
             z_tensor.append([self.basis[n][0].z, self.basis[n][1].z])
         return(z_tensor)
 
+    def dump_sample(self):
+        res = {
+            'CS_class' : self.CS_class.class_name,
+            'hybridize' : self.hybridize,
+            'z_tensor' : self.get_z_tensor(),
+            'S' : self.S,
+            'H' : self.H,
+            'S_cond' : self.S_cond,
+            'E_ground' : self.E_ground,
+            'S_hybrid' : self.S_hybrid,
+            'H_hybrid' : self.H_hybrid,
+            'duration' : self.duration
+            }
+        return res
+
     def create_CS_state(self, Z_line):
         # creates a spin-pair of CS states of the specified class.
 
@@ -104,6 +236,93 @@ class CS_sample:
         else:
             # Z is flat
             return([self.CS_class(self.M, self.S_alpha, Z_line[:self.solver.N_MO]), self.CS_class(self.M, self.S_beta, Z_line[self.solver.N_MO:])])
+
+    # Matrix retrieval methods
+
+    def get_S(self, aug_S = None, aug_S_hybrid = None, trim = None):
+        if trim is None:
+            N_max = self.N
+        else:
+            N_max = trim
+        if N_max == 0:
+            # Special case
+            CS_sample.CS_sample_Correspondent.warning("Retrieving S matrix with zero CS elements included.")
+            S_trim = np.empty( shape = (0, 0) )
+        else:
+            S_trim = np.array(self.S)[:N_max, :N_max]
+        if self.hybridize:
+            if aug_S is None:
+                res = np.zeros((N_max + 1, N_max + 1), dtype = complex)
+                res[1:, 1:] = S_trim
+                res[0, 0] = 1.0 # < CISD | CIDS > = 1.0
+                res[0, 1:] = self.S_hybrid[:N_max]
+                res[1:, 0] = np.conjugate(self.S_hybrid[:N_max])
+            else:
+                res = np.zeros((N_max + 2, N_max + 2), dtype = complex)
+                res[1:N_max + 1, 1:N_max + 1] = S_trim
+                res[0, 0] = 1.0 # < CISD | CIDS > = 1.0
+                res[0, 1:N_max + 1] = self.S_hybrid[:N_max]
+                res[1:N_max + 1, 0] = np.conjugate(self.S_hybrid[:N_max])
+                # aug
+                res[0, N_max + 1] = aug_S_hybrid
+                res[N_max + 1, 0] = np.conjugate(aug_S_hybrid)
+                res[1:N_max + 1, N_max + 1] = aug_S[:N_max]
+                res[N_max + 1, 1:N_max + 1] = np.conjugate(aug_S[:N_max])
+                res[N_max + 1, N_max + 1] = 1.0
+        else:
+            if aug_S is None:
+                res = np.array(S_trim)
+            else:
+                res = np.zeros((N_max + 1, N_max + 1), dtype = complex)
+                res[:N_max, :N_max] = S_trim
+                res[N_max, N_max] = 1.0
+                res[:N_max, N_max] = aug_S[:N_max]
+                res[N_max, :N_max] = np.conjugate(aug_S[:N_max])
+        return res
+
+    def get_H(self, aug_E = None, aug_H = None, aug_E_hybrid = None, trim = None):
+        if trim is None:
+            N_max = self.N
+        else:
+            N_max = trim
+        if N_max == 0:
+            # Special case
+            H_trim = np.empty( shape = (0, 0) )
+        else:
+            H_trim = np.array(self.H)[:N_max, :N_max]
+        if self.hybridize:
+            if aug_E is None:
+                res = np.zeros((N_max + 1, N_max + 1), dtype = complex)
+                res[1:, 1:] = H_trim
+                res[0, 0] = self.solver.LE_sol['E'] # TODO store this in case LE sol changes? Should always be CISD i guess...
+                res[0, 1:] = self.H_hybrid[:N_max]
+                res[1:, 0] = np.conjugate(self.H_hybrid[:N_max])
+            else:
+                res = np.zeros((N_max + 2, N_max + 2), dtype = complex)
+                res[1:N_max + 1, 1:N_max + 1] = H_trim
+                res[0, 0] = self.solver.LE_sol['E']
+                res[0, 1:N_max + 1] = self.H_hybrid[:N_max]
+                res[1:N_max + 1, 0] = np.conjugate(self.H_hybrid[:N_max])
+                # aug
+                res[0, N_max + 1] = aug_E_hybrid
+                res[N_max + 1, 0] = np.conjugate(aug_E_hybrid)
+                res[1:N_max + 1, N_max + 1] = aug_H[:N_max]
+                res[N_max + 1, 1:N_max + 1] = np.conjugate(aug_H[:N_max])
+                res[N_max + 1, N_max + 1] = aug_E
+        else:
+            if aug_E is None:
+                res = np.array(H_trim)
+            else:
+                res = np.zeros((N_max + 1, N_max + 1), dtype = complex)
+                res[:N_max, :N_max] = H_trim
+                res[N_max, N_max] = aug_E
+                res[:N_max, N_max] = aug_H[:N_max]
+                res[N_max, :N_max] = np.conjugate(aug_H[:N_max])
+        return res
+
+    def get_E_ground_update(self, aug_S, aug_E, aug_H, aug_S_hybrid = None, aug_E_hybrid = None):
+        return lowest_eigenval_safe(self.get_H(aug_E, aug_H, aug_E_hybrid), self.get_S(aug_S, aug_S_hybrid))
+
 
     # Some more interesting methods, which may use the solver object and its methods
 
@@ -278,31 +497,25 @@ class CS_sample:
         E_no_offset = E - self.E_ground[0]
         return(E_no_offset + k * EPS * cond * abs(E_no_offset)) # The lower the score, the better.
 
-    def add_best_of_subsample(self, sampler_inst, min_tries = 1, max_tries = 100, max_cond = 1e8, S_ID = None, semaphor_offset = None, heuristic = "struct", reject_high_overlap = False):
+    def add_best_of_subsample(self, sampler_inst, min_tries = 1, max_tries = 100, max_cond = 1e8, S_ID = None, heuristic = "struct", reject_high_overlap = False):
         # Selects one vector from subsample which minimises ground state energy
         # when added to the sample
         # subsample can either be a list of basis vectors or a z tensor ndarray
         # heuristic describes how we compare the candidates.
 
-
-        if (S_ID is not None) and (semaphor_offset is None):
-            # we assume that every step has the same sized subsample
-            if heuristic in ["struct", "score"]:
-                semaphor_offset = min_tries * ((self.N + 1) * self.N / 2.0 - 1) + 1
-            if heuristic == "S":
-                semaphor_offset = (self.N + 1) * self.N / 2.0
-
-        aug_S = np.zeros((self.N + 1, self.N + 1), dtype=complex)
-        aug_H = np.zeros((self.N + 1, self.N + 1), dtype=complex)
-
-        aug_S[:self.N, :self.N] = self.S
-        aug_H[:self.N, :self.N] = self.H
+        aug_S = np.zeros(self.N, dtype=complex) # [i] = < basis[i] | candidate >
+        aug_H = np.zeros(self.N, dtype=complex) # [i] = < basis[i] | H | candidate >
+        aug_E = None # < candidate | H | candidate >
+        aug_S_hybrid = None # < CISD | candidate >
+        aug_E_hybrid = None # < CISD | H | candidate >
 
         min_ground_state = self.E_ground[self.N - 1]
         best_addition = None
         best_self_E = None
         best_S_part = None
         best_H_part = None
+        best_S_hybrid = None
+        best_E_hybrid = None
         best_addition_proj = 1.0
         best_S_cond = None
 
@@ -315,6 +528,8 @@ class CS_sample:
             nonlocal best_self_E
             nonlocal best_S_part
             nonlocal best_H_part
+            nonlocal best_S_hybrid
+            nonlocal best_E_hybrid
             nonlocal best_addition_proj
             nonlocal best_S_cond
 
@@ -325,42 +540,55 @@ class CS_sample:
             best_S_cond = candidate_cond
             if reject_high_overlap:
                 best_addition_proj = candidate_proj
-            best_S_part = aug_S[:,self.N].copy()
+            best_S_part = aug_S.copy()
+            best_S_hybrid = aug_S_hybrid
             if candidate_E_ground is None:
                 min_ground_state = None
             else:
                 min_ground_state = candidate_E_ground
-                best_self_E = aug_H[self.N][self.N]
-                best_H_part = aug_H[:,self.N].copy()
+                best_self_E = aug_E
+                best_H_part = aug_H.copy()
+                best_E_hybrid = aug_E_hybrid
+
+
+        # We create a sub-semaphor here
+        S_local_ID = CS_sample.CS_sample_Correspondent.enter(f"Adding vector no. {self.N + 1}", semaphored = True, label = f'V {self.N + 1}', tau_space = min_tries * (self.N + 1))
 
 
         # We always consider the first sample as a potential best sample
         candidate = self.create_CS_state(sampler_inst.get_sample())
         for a in range(self.N):
-            aug_S[a][self.N] = self.basis[a][0].norm_overlap(candidate[0]) * self.basis[a][1].norm_overlap(candidate[1])
-            aug_S[self.N][a] = np.conjugate(aug_S[a][self.N])
-        aug_S[self.N][self.N] = 1.0
+            aug_S[a] = self.basis[a][0].norm_overlap(candidate[0]) * self.basis[a][1].norm_overlap(candidate[1])
+        if self.hybridize:
+            aug_S_hybrid = self.solver.LE_overlap(candidate)
 
         for a in range(self.N):
-            aug_H[a][self.N] = self.solver.H_overlap(self.basis[a], candidate)
+            aug_H[a] = self.solver.H_overlap(self.basis[a], candidate)
 
             if S_ID is not None:
                 CS_sample.CS_sample_Correspondent.semaphor_progress(S_ID = S_ID)
+            CS_sample.CS_sample_Correspondent.semaphor_progress(S_ID = S_local_ID)
 
-            aug_H[self.N][a] = np.conjugate(aug_H[a][self.N])
-        aug_H[self.N][self.N] = self.solver.H_overlap(candidate, candidate).real
+        aug_E = self.solver.H_overlap(candidate, candidate).real
+        if self.hybridize:
+            aug_E_hybrid = self.solver.LE_H_overlap(candidate)
 
         if S_ID is not None:
             CS_sample.CS_sample_Correspondent.semaphor_progress(S_ID = S_ID)
+        CS_sample.CS_sample_Correspondent.semaphor_progress(S_ID = S_local_ID)
 
         # Now we find the new ground state energy
-        candidate_E_ground = lowest_E_safe(aug_H, aug_S)
+        candidate_E_ground = self.get_E_ground_update(aug_S, aug_E, aug_H, aug_S_hybrid, aug_E_hybrid)
 
-        accept_candidate(candidate, candidate_E_ground, np.linalg.cond(aug_S), np.dot(np.conjugate(aug_S[:self.N,self.N]), S_inv @ aug_S[:self.N,self.N]))
+        accept_candidate(candidate, candidate_E_ground, np.linalg.cond(self.get_S(aug_S, aug_S_hybrid)), np.dot(np.conjugate(aug_S), S_inv @ aug_S))
 
         N_tries = 0 # Number of attempts. We won't terminate until at least min_tries.
 
         def semaphor_record_work(dtau = 1):
+            if N_tries < min_tries:
+                CS_sample.CS_sample_Correspondent.semaphor_progress(dtau, S_ID = S_local_ID)
+            else:
+                CS_sample.CS_sample_Correspondent.semaphor_overtime(dtau, S_ID = S_local_ID)
             if S_ID is not None:
                 if N_tries < min_tries:
                     CS_sample.CS_sample_Correspondent.semaphor_progress(dtau, S_ID = S_ID)
@@ -375,20 +603,20 @@ class CS_sample:
             if heuristic == "struct":
                 # We augment the overlap matrix
                 for a in range(self.N):
-                    aug_S[a][self.N] = self.basis[a][0].norm_overlap(candidate[0]) * self.basis[a][1].norm_overlap(candidate[1])
-                    aug_S[self.N][a] = np.conjugate(aug_S[a][self.N])
-                aug_S[self.N][self.N] = 1.0
+                    aug_S[a] = self.basis[a][0].norm_overlap(candidate[0]) * self.basis[a][1].norm_overlap(candidate[1])
+                if self.hybridize:
+                    aug_S_hybrid = self.solver.LE_overlap(candidate)
 
                 candidate_proj = None
                 """if reject_high_overlap:
-                    candidate_proj = np.dot(np.conjugate(aug_S[:self.N,self.N]), S_inv @ aug_S[:self.N,self.N])
+                    candidate_proj = np.dot(np.conjugate(aug_S), S_inv @ aug_S)
                     if candidate_proj > best_addition_proj:
                         # We reject this state without calculating the new min E because it is not orthogonal enough
                         if update_semaphor:
                             CS_sample.CS_sample_Correspondent.update_semaphor_event(semaphor_offset + (min(N_tries, min_tries) + 1) * (self.N + 1))
                         continue"""
 
-                candidate_cond = np.linalg.cond(aug_S)
+                candidate_cond = np.linalg.cond(self.get_S(aug_S, aug_S_hybrid))
                 if not np.isfinite(candidate_cond):
                     candidate_cond = np.inf
 
@@ -409,17 +637,18 @@ class CS_sample:
 
                 # We augment the Hamiltonian matrix
                 for a in range(self.N):
-                    aug_H[a][self.N] = self.solver.H_overlap(self.basis[a], candidate)
+                    aug_H[a] = self.solver.H_overlap(self.basis[a], candidate)
 
                     semaphor_record_work()
 
-                    aug_H[self.N][a] = np.conjugate(aug_H[a][self.N])
-                aug_H[self.N][self.N] = self.solver.H_overlap(candidate, candidate).real
+                aug_E = self.solver.H_overlap(candidate, candidate).real
+                if self.hybridize:
+                    aug_E_hybrid = self.solver.LE_H_overlap(candidate)
 
                 semaphor_record_work()
 
                 # Now we find the new ground state energy
-                candidate_E_ground = lowest_E_safe(aug_H, aug_S)
+                candidate_E_ground = self.get_E_ground_update(aug_S, aug_E, aug_H, aug_S_hybrid, aug_E_hybrid)
                 #assert candidate_E_ground <= self.E_ground[self.N - 1] # By Cauchy interlacing theorem
 
                 if (not best_feasible):
@@ -433,11 +662,11 @@ class CS_sample:
 
             elif heuristic == "score":
                 for a in range(self.N):
-                    aug_S[a][self.N] = self.basis[a][0].norm_overlap(candidate[0]) * self.basis[a][1].norm_overlap(candidate[1])
-                    aug_S[self.N][a] = np.conjugate(aug_S[a][self.N])
-                aug_S[self.N][self.N] = 1.0
+                    aug_S[a] = self.basis[a][0].norm_overlap(candidate[0]) * self.basis[a][1].norm_overlap(candidate[1])
+                if self.hybridize:
+                    aug_S_hybrid = self.solver.LE_overlap(candidate)
 
-                candidate_cond = np.linalg.cond(aug_S)
+                candidate_cond = np.linalg.cond(self.get_S(aug_S, aug_S_hybrid))
                 if not np.isfinite(candidate_cond):
                     # infinite condition number = reject
                     semaphor_record_work(self.N + 1)
@@ -445,16 +674,17 @@ class CS_sample:
 
                 # We augment the Hamiltonian matrix
                 for a in range(self.N):
-                    aug_H[a][self.N] = self.solver.H_overlap(self.basis[a], candidate)
+                    aug_H[a] = self.solver.H_overlap(self.basis[a], candidate)
 
                     semaphor_record_work()
 
-                    aug_H[self.N][a] = np.conjugate(aug_H[a][self.N])
-                aug_H[self.N][self.N] = self.solver.H_overlap(candidate, candidate).real
+                aug_E = self.solver.H_overlap(candidate, candidate).real
+                if self.hybridize:
+                    aug_E_hybrid = self.solver.LE_H_overlap(candidate)
 
                 semaphor_record_work()
 
-                candidate_E_ground = lowest_E_safe(aug_H, aug_S)
+                candidate_E_ground = self.get_E_ground_update(aug_S, aug_E, aug_H, aug_S_hybrid, aug_E_hybrid)
 
                 if self.score(candidate_E_ground, candidate_cond) < self.score(min_ground_state, best_S_cond):
                     accept_candidate(candidate, candidate_E_ground, candidate_cond, None)
@@ -468,26 +698,27 @@ class CS_sample:
             CS_sample.CS_sample_Correspondent.warning(f"Sampler exited sampling due to hard cap on max tries reached. Current condition number: {best_S_cond} (> {max_cond})")
 
             if min_ground_state is None:
-                aug_S[:, self.N] = best_S_part
-                aug_S[self.N, :self.N] = np.conjugate(best_S_part[:self.N])
-                aug_S[self.N, self.N] = 1.0
+                aug_S = best_S_part
+                aug_S_hybrid = best_S_hybrid
 
                 for a in range(self.N):
-                    aug_H[a][self.N] = self.solver.H_overlap(self.basis[a], best_addition)
-                    aug_H[self.N][a] = np.conjugate(aug_H[a][self.N])
-                aug_H[self.N][self.N] = self.solver.H_overlap(best_addition, best_addition).real
+                    aug_H[a] = self.solver.H_overlap(self.basis[a], best_addition)
+                aug_E = self.solver.H_overlap(best_addition, best_addition).real
+                if self.hybridize:
+                    aug_E_hybrid = self.solver.LE_H_overlap(candidate)
 
-                candidate_E_ground = lowest_E_safe(aug_H, aug_S)
+                candidate_E_ground = self.get_E_ground_update(aug_S, aug_E, aug_H, aug_S_hybrid, aug_E_hybrid)
 
                 min_ground_state = candidate_E_ground
-                best_self_E = aug_H[self.N][self.N]
-                best_H_part = aug_H[:,self.N].copy()
+                best_self_E = aug_E
+                best_H_part = aug_H.copy()
+                best_E_hybrid = aug_E_hybrid
 
+        self.duration += CS_sample.CS_sample_Correspondent.exit()
 
         # We now formally add the best candidate to state properties
-        self.add_basis_vector(best_addition, best_self_E, S_part = best_S_part, H_part = best_H_part)
+        self.add_basis_vector(best_addition, best_self_E, S_part = best_S_part, H_part = best_H_part, new_S_cond = best_S_cond, new_S_hybrid = best_S_hybrid, new_E_hybrid = best_E_hybrid)
 
-        self.S_cond.append(best_S_cond)
         self.E_ground.append(min_ground_state)
 
     """def refine(self, subsample, min_orth = 1e-6):
@@ -559,5 +790,29 @@ class CS_sample:
                     self.basis[i] = subsample[i][best_candidate_i]
                 self.H = #TODO
     """
+
+    # -------------------------- Refinement methods ---------------------------
+    # Two refinement strategies:
+    #   -replace
+    #   -delete
+    # Two ways to trigger refinement:
+    #   -regularly (i.e. every N_ref basis vectors...)
+    #   -when a condition is met:
+    #      -Whenever the condition number exceeds some threshold (constant or basis-size dependent)
+    #      -Whenever the sampling process fails to find a feasible candidate
+    #      -Whenever there exists a basis state which is ripe enough for refinement
+    #         -If its projection into the remaining basis sample exceeds some value
+    #         -If its presence lowers the ground state energy by a sufficiently small amount
+
+    def refine_replace(self, sampler_inst, min_tries = 1, max_tries = 100, max_cond = 1e8, S_ID = None, semaphor_offset = None, heuristic = "struct"):
+        pass
+
+    # -------------------------- Relaxation methods ---------------------------
+    # Relaxation means we alter the sampling parameters mid-sampling process to
+    # widen its reach in z-parameter space.
+    # For MNDs, this can happen in multiple ways:
+    #   -Increase variances, keep correlations constant (increases covariances)
+    #   -Increase variances, keep covariances constant (weakens correlation)
+    #   -Lower covariances, keep variances constant (weakens correlation)
 
 

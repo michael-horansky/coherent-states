@@ -43,7 +43,7 @@ def get_log_ticks(minpower, maxpower):
 nontrivial_separations = []
 
 
-ds_id = "CO_S"
+ds_id = "CO_Sc"
 N_rep = 20
 cur_molecule = 'N2'
 N = 50
@@ -102,16 +102,6 @@ for N_MO_i in range(len(N_MO_vals)):
 
     sys_id = f"ccpVDZ_N_MO={N_MO_vals[N_MO_i]}"
 
-    # Assemble the molecules we work with
-    mol_objs = {} # [sep coef] = pyscf.gto.mol object
-    cur_am = mol_catalogue[cur_molecule]
-    cur_am.basis = abf_basis
-
-    for separation_coef in [1.0] + nontrivial_separations:
-        mol_objs[separation_coef] = cur_am.get_gto_Mole(separation_coef)
-
-
-
     E_data = [] # [data i] = {coef, CI, ref, ds : { measurement, extrapolation, extrapolation error} }
     E_base_err = {} # [dataset label] = E base err
 
@@ -119,10 +109,6 @@ for N_MO_i in range(len(N_MO_vals)):
     mol_solvers = {} # [sep coef] = ground_state_solver object
     # Standard sep
     mol_solvers[1.0] = ground_state_solver(f"{cur_molecule}_{sys_id}_dist=1.0")
-    mol_solvers[1.0].initialise_molecule(mol_objs[1.0], HF_method = "RHF", N_MO = N_MO_vals[N_MO_i])
-
-    if S is None:
-        S = mol_solvers[1.0].S
 
     # for the base separation, we actually don't care about the _nf suffix.
     base_sep_dataset_buf = {}
@@ -131,7 +117,11 @@ for N_MO_i in range(len(N_MO_vals)):
         base_sep_dataset_buf[ds] = ds.rstrip('_nf')
         base_sep_datasets_to_load.append(base_sep_dataset_buf[ds])
 
-    mol_solvers[1.0].load_data(["self_analysis", "measured_datasets"], base_sep_datasets_to_load)
+    mol_solvers[1.0].load_data(["molecule", "self_analysis", "measured_datasets"], base_sep_datasets_to_load)
+
+    if S is None:
+        S = mol_solvers[1.0].S
+
     #mol_solvers[1.0].full_CI_sol()
     #mol_solvers[1.0].find_LE_solution("SE", diag_alg = "SCF")
     #mol_solvers[1.0].find_ground_state("LE_Zombie_cov_RSOPM_moment_matching", N = N, N_sub = N_sub, N_no_cov = 0, rs = rs, dataset_label = global_ds_label)
@@ -155,14 +145,13 @@ for N_MO_i in range(len(N_MO_vals)):
         #duration = mol_solvers[1.0].disk_jockey.metadata[ds]["result_energy_states"]["duration"]
 
 
-    mol_solvers[1.0].save_data()
+    #mol_solvers[1.0].save_data()
 
 
     for i in range(len(nontrivial_separations)):
         separation_coef = nontrivial_separations[i]
         mol_solvers[separation_coef] = ground_state_solver(f"{cur_molecule}_{sys_id}_dist={separation_coef}")
-        mol_solvers[separation_coef].initialise_molecule(mol_objs[separation_coef], HF_method = "RHF", N_MO = N_MO_vals[N_MO_i])
-        mol_solvers[separation_coef].load_data(["self_analysis", "measured_datasets"], datasets_to_load)
+        mol_solvers[separation_coef].load_data(["molecule", "self_analysis", "measured_datasets"], datasets_to_load)
         #mol_solvers[separation_coef].full_CI_sol()
         #mol_solvers[separation_coef].find_LE_solution("SE", diag_alg = "SCF")
         #mol_solvers[separation_coef].find_ground_state("Qubit_from_z_tensor", z = basis_sample_z_tensor, dataset_label = global_ds_label)
@@ -174,7 +163,7 @@ for N_MO_i in range(len(N_MO_vals)):
         E_data.append(mol_solvers[separation_coef].get_dataset_info(datasets_to_load, E_base_err))
         E_data[-1]["c"] = separation_coef
         #mol_solvers[separation_coef].plot_datasets(reference_energies = [])
-        mol_solvers[separation_coef].save_data()
+        #mol_solvers[separation_coef].save_data()
 
 
     coefspace = {}

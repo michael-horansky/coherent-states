@@ -9,6 +9,7 @@ mol_solver_degenerate_aggregator.register_parameters({
         'scale' : {'label' : 'mol scale'},
         'HF_method' : {'label': 'HF method'},
         'basis' : {'label': 'basis'},
+        # NOTE add spin here?
         'N_MO' : {'label' : 'No. of MOs'}
     })
 
@@ -20,15 +21,20 @@ mol_solver_degenerate_aggregator.register_parameters({
         'E_CISD' : {'label' : 'CISD energy'}
     })
 
-# Sampling strategy parameters
+# Parameter sampling strategy parameters
 
 mol_solver_degenerate_aggregator.register_parameters({
-        'method' : {'label' : 'sampling method'},
-        'N' : {'label' : 'total basis size'},
-        'N_sub' : {'label' : 'candidates per vector'},
-        'rs' : {'label' : 'phase rand.'},
-        'sym' : {'label' : 'spin-symmetrisation'},
-        'alpha' : {'label' : 'correlation strength'},
+        'p_method' : {'label' : 'param. sampling method'},
+        'pr' : {'label' : 'phase rand.'},
+        'sym' : {'label' : 'spin-symmetrisation'}
+    })
+
+
+# Sample basis parameters
+
+mol_solver_degenerate_aggregator.register_parameters({
+        'min_tries' : {'label' : 'min. candidates per vector'},
+        'max_tries' : {'label' : 'max. candidates per vector'},
         'heur' : {'label' : 'candidate selection heuristic'}
     })
 
@@ -36,6 +42,7 @@ mol_solver_degenerate_aggregator.register_parameters({
 
 mol_solver_degenerate_aggregator.register_parameters({
         'ds' : {'label' : 'dataset label'},
+        'N' : {'label' : 'total basis size'},
         'E [H]' : {'label' : 'G.s. energy [Hartree]', 'identifying' : False}
     })
 

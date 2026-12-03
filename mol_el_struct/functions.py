@@ -361,3 +361,36 @@ ref_energy_colors = {
     "trimmed CI" : "#6699ff"
     }
 
+
+
+# ----------------------- Standard naming conventions
+
+def system_label(mol, basis, N_MO, dist = 1):
+
+    parsed_mol = mol
+
+    parsed_basis = basis.replace('-', '')
+
+    parsed_N_MO = ("M=all" if N_MO == 0 else f"M={N_MO}")
+
+    res = f"{parsed_mol}_{parsed_basis}_{parsed_N_MO}"
+
+    if dist != 1.0:
+        res += f"_dist={dist}"
+
+    return res
+
+def dataset_label(p_method, idx, hybrid):
+    res = p_method
+
+    if hybrid == 1:
+        res += "_H"
+
+    res += f"_i{idx:02d}"
+
+    return res
+
+
+
+
+
